@@ -781,14 +781,9 @@ def build_linux_bundle(version):
             '"--remap-path-prefix=%s=/ag_unlocker"$\'\\x1f\''
             '"--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo"; '
         ) % repo_wsl
-        # The full version, build number included, as the Windows build gets it
-        # (build.rs → `update::current_version`). Without it the ELF called itself
-        # plain "2.15.0", so every Linux build - `2.15.0_1` too - showed «новая
-        # версия» for the very release it was, and the TUI title said 2.15.0.
-        full_version = 'export AG_FULL_VERSION="%s"; ' % version
         build_cmd = (
             '. "$HOME/.cargo/env"; cd "%s" || exit 1; T="%s"; mkdir -p "$T" || exit 1; '
-            + remap + full_version +
+            + remap +
             'echo "TARGET_DIR=$T"; '
             '%s --target-dir "$T" %s >"$T/messages.json" 2>"$T/build.log"; rc=$?; '
             'if [ $rc -eq 0 ]; then tail -n 3 "$T/build.log"; else tail -n 40 "$T/build.log"; fi; '
@@ -1007,13 +1002,13 @@ def build_macos_bundle(version):
             '. "$HOME/.cargo/env"; export PATH="$HOME/.local/bin:$PATH"; '
             'cd "%s" || exit 1; T="%s"; mkdir -p "$T" || exit 1; '
             + remap +
-            'export AG_FULL_VERSION="%s" SDKROOT="%s" MACOSX_DEPLOYMENT_TARGET="%s"; '
+            'export SDKROOT="%s" MACOSX_DEPLOYMENT_TARGET="%s"; '
             'echo "TARGET_DIR=$T"; '
             'cargo zigbuild --release --bin ag_unlocker --target %s --target-dir "$T" %s '
             '>"$T/messages.json" 2>"$T/build.log"; rc=$?; '
             'if [ $rc -eq 0 ]; then tail -n 3 "$T/build.log"; else tail -n 40 "$T/build.log"; fi; '
             'exit $rc'
-        ) % (repo_wsl, MACOS_CACHE, version, sdk, MACOS_DEPLOYMENT_TARGET, MACOS_TARGET, CARGO_JSON)
+        ) % (repo_wsl, MACOS_CACHE, sdk, MACOS_DEPLOYMENT_TARGET, MACOS_TARGET, CARGO_JSON)
         res = _wsl_run(distro, build_cmd, capture=True)
         lines = [l.rstrip() for l in (res.stdout or "").splitlines() if l.strip()]
         marker = [l.strip() for l in lines if l.strip().startswith("TARGET_DIR=")]
@@ -1089,27 +1084,22 @@ def main():
     os.chdir(os.path.dirname(os.path.abspath(__file__)))
     print("[INFO] Starting build process...")
 
-    VERSION = "2.35.2"
-    version = VERSION
-    # The Cargo package version has three components; release names can also
-    # carry a build number, e.g. 2.9.1_14.
-    cargo_version = ".".join(version.split("_")[0].split(".")[:3])
+    # The fork's own version, from Cargo.toml (1.0.0, 1.0.1, ...): since 1.0.0
+    # it no longer follows Antigravity's numbering, and Cargo.toml is the one
+    # place it is set - this script reads it and never rewrites it.
+    with open("Cargo.toml", 'r', encoding='utf-8') as f:
+        m = re.search(r'^version\s*=\s*"([^"]*)"', f.read(), flags=re.MULTILINE)
+    if not m or not re.fullmatch(r'\d+\.\d+\.\d+', m.group(1)):
+        raise SystemExit("[ERROR] В Cargo.toml нет версии вида MAJOR.MINOR.PATCH")
+    version = m.group(1)
+    cargo_version = version
     print(f"[INFO] Build version: {version}")
 
     try:
-        # 1. Sync the version in Cargo.toml so env!("CARGO_PKG_VERSION") matches
-        #    this release.
-        with open("Cargo.toml", 'r', encoding='utf-8') as f:
-            cargo_content = f.read()
-        cargo_content = re.sub(r'^version\s*=\s*"[^"]*"', f'version = "{cargo_version}"', cargo_content, flags=re.MULTILINE)
-        with open("Cargo.toml", 'w', encoding='utf-8') as f:
-            f.write(cargo_content)
-
         # 2. Build the release binary (only the main target). No source edits are
         #    made, so there is nothing sensitive that could be left behind.
         print("[INFO] Запуск компиляции (Release mode)...")
         cargo_env = os.environ.copy()
-        cargo_env["AG_FULL_VERSION"] = version
         home = os.path.expanduser("~")
         cargo_home = os.environ.get("CARGO_HOME") or os.path.join(home, ".cargo")
         cargo_env.pop("RUSTFLAGS", None)
@@ -1148,9 +1138,8 @@ def main():
 
         # Provenance record. Written after compression so the hash is of the file
         # that actually ships.
-        # Row keyed by the full shipped version (e.g. 2.8.1.1); the token is
-        # derived from cargo_version (2.8.1) to match the value baked into the
-        # binary, since a 4th version digit doesn't change the canary salt.
+        # The token is derived from the package version, the value build.rs
+        # bakes into the binary.
         token = release_token(cargo_version)
         ledger = record_canary(version, token, out_path)
         print(f"\n[i] Канарейка релиза: {token}")

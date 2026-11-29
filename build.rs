@@ -34,16 +34,12 @@ fn token_for(seed: &str, sep: &str, version: &str) -> String {
 fn main() {
     println!("cargo:rerun-if-changed=src/canary.rs");
     println!("cargo:rerun-if-changed=build.rs");
-    println!("cargo:rerun-if-env-changed=AG_FULL_VERSION");
     println!("cargo:rerun-if-env-changed=AG_RELEASES_REPO");
 
-    if let Ok(full_ver) = env::var("AG_FULL_VERSION") {
-        let trimmed = full_ver.trim();
-        if !trimmed.is_empty() {
-            println!("cargo:rustc-env=AG_FULL_VERSION={}", trimmed);
-        }
-    }
-
+    // The fork's version is Cargo.toml's and nothing else (since 1.0.0, its own
+    // numbering): the window, --version, --status and the update check all read
+    // CARGO_PKG_VERSION, and the release tag has to be v<this>. The
+    // AG_FULL_VERSION override of the 2.35.x scheme (2.35.1_1, ...) is gone.
     let version = env::var("CARGO_PKG_VERSION").unwrap_or_default();
     let canary_src = fs::read_to_string("src/canary.rs").expect("src/canary.rs is missing");
     let seed = const_from_canary_rs(&canary_src, "CANARY_SEED");
@@ -94,7 +90,7 @@ fn main() {
                 static_canary, release_token
             ),
         );
-        // Kept in step with Cargo.toml, which build_rust.py rewrites per release.
+        // Cargo.toml's version, the one the binary reports.
         res.set("FileVersion", &version);
         res.set("ProductVersion", &version);
         res.compile().unwrap();

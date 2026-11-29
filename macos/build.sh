@@ -8,10 +8,9 @@
 #   macos/build.sh --arm64-only    one slice, for a quicker local build
 #   macos/build.sh --skip-build    reuse the last release binaries
 #
-# Version: Cargo.toml's, the one that goes with the Antigravity release of the
-# same number. A fix of the unlocker in between is 2.35.1_1, _2, ...: set
-# AG_FULL_VERSION=2.35.1_1 (CI does, from the tag); Cargo.toml stays 2.35.1,
-# and the binary shows and compares the full version (build.rs, update.rs).
+# Version: the fork's own, from Cargo.toml (1.0.0, 1.0.1, ...), independent of
+# Antigravity's numbering since 1.0.0. The file names, the bundle and the binary
+# all carry it; the release tag is v<version> (.github/workflows/macos.yml).
 #
 # Signed ad hoc: Gatekeeper asks once on first launch of a downloaded copy.
 # Developer ID signing and notarization are the manual steps in
@@ -37,15 +36,16 @@ while [ $# -gt 0 ]; do
 done
 
 VER=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
-FULL_VER=${AG_FULL_VERSION:-$VER}
-if [ "$FULL_VER" != "$VER" ] && ! [[ "$FULL_VER" =~ ^${VER//./\\.}_[0-9]+$ ]]; then
-  echo "AG_FULL_VERSION=$FULL_VER does not fit Cargo.toml's $VER: use $VER or ${VER}_<n>" >&2
+if ! [[ "$VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+  echo "Cargo.toml's version $VER is not MAJOR.MINOR.PATCH" >&2
   exit 2
 fi
-export AG_FULL_VERSION=$FULL_VER
-ASSET_VER=$FULL_VER
-# The bundle's machine-readable version is dotted: 2.35.1_1 -> 2.35.1.1.
-BUNDLE_VER=${FULL_VER//_/.}
+if [ -n "${AG_FULL_VERSION:-}" ] && [ "$AG_FULL_VERSION" != "$VER" ]; then
+  echo "AG_FULL_VERSION is no longer used: the version is Cargo.toml's ($VER). Unset it." >&2
+  exit 2
+fi
+ASSET_VER=$VER
+BUNDLE_VER=$VER
 if [ ${#TARGETS[@]} -gt 1 ]; then ARCH_TAG=universal; else ARCH_TAG=arm64; fi
 NAME="AG_${ASSET_VER}_macos"
 APP_NAME="Antigravity Unlocker.app"
@@ -134,7 +134,7 @@ hdiutil create -quiet -volname "$VOLUME" -srcfolder "$DMG_ROOT" -fs HFS+ \
   -format UDZO -ov "$OUT/$DMG"
 hdiutil verify -quiet "$OUT/$DMG"
 
-echo "version=$FULL_VER"
+echo "version=$VER"
 echo "name=$NAME"
 echo "tgz=$OUT/$NAME.tar.gz"
 echo "app_zip=$OUT/$APP_ZIP"

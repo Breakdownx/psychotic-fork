@@ -260,7 +260,7 @@ fn parse(text: &str) -> Option<Settings> {
 /// the relay re-reads this every 20 s - sees the old file or the new one, never
 /// the empty one `fs::write` leaves between truncating and writing. Per process,
 /// so two savers never share a temp.
-fn write_replacing(path: &Path, text: &str) -> std::io::Result<()> {
+pub(crate) fn write_replacing(path: &Path, text: &str) -> std::io::Result<()> {
     let mut tmp = path.as_os_str().to_os_string();
     tmp.push(format!(".{}.tmp", std::process::id()));
     let tmp = PathBuf::from(tmp);

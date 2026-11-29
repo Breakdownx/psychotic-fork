@@ -196,13 +196,14 @@ impl App {
 
     fn title_line(&self) -> Line<'static> {
         let mut spans = vec![Span::styled(
-            format!(" Antigravity Unlocker 2 v{} ", update::current_version()),
+            format!(" {} ", update::fork_title()),
             Style::new().fg(palette::CYAN).add_modifier(Modifier::BOLD),
         )];
         if let Some(rel) = &self.update {
             spans.push(Span::styled(
                 format!(
-                    " ⬆ новая версия {}: {} ",
+                    " ⬆ новая версия {} {}: {} ",
+                    update::FORK_NAME,
                     rel.display_version(),
                     update::releases_latest_url()
                 ),

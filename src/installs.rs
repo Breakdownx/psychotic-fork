@@ -358,6 +358,38 @@ pub fn vscode_extension_installed() -> bool {
     })
 }
 
+/// The newest version of the Antigravity extension installed in any VS
+/// Code-family editor, from its folder name (`google.google-antigravity-<ver>`,
+/// possibly with a platform suffix).
+pub fn vscode_extension_version() -> Option<String> {
+    let home = PathBuf::from(env::var_os("USERPROFILE").or_else(|| env::var_os("HOME"))?);
+    let mut best: Option<String> = None;
+    for d in VSCODE_EXTENSION_DIRS {
+        let Ok(entries) = fs::read_dir(home.join(d).join("extensions")) else {
+            continue;
+        };
+        for e in entries.flatten() {
+            let name = e.file_name().to_string_lossy().to_ascii_lowercase();
+            let Some(rest) = name.strip_prefix("google.google-antigravity-") else {
+                continue;
+            };
+            let version: String = rest
+                .chars()
+                .take_while(|c| c.is_ascii_digit() || *c == '.')
+                .collect();
+            let version = version.trim_end_matches('.').to_string();
+            if version.contains('.')
+                && best
+                    .as_deref()
+                    .is_none_or(|b| crate::update::is_newer_version(&version, b))
+            {
+                best = Some(version);
+            }
+        }
+    }
+    best
+}
+
 /// `~/.gemini/bin`: the backend of the VS Code extension and of IDE 2.6.0.
 fn is_gemini_bin(install: &Path) -> bool {
     install.file_name().is_some_and(|n| n == "bin")

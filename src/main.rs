@@ -11,6 +11,7 @@ use std::env;
 mod asar;
 mod background;
 mod canary;
+mod client_check;
 mod dns;
 mod deactivate;
 mod sidecar;

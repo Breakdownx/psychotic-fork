@@ -2,6 +2,8 @@
 
 use std::path::PathBuf;
 
+pub use crate::client_check::{ClientVersion, Summary as CheckSummary};
+
 /// Everything the UI can flip.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Cap {
@@ -86,6 +88,9 @@ pub struct InstallRow {
     pub patched: Option<bool>,
     /// Added by hand through the pencil, rather than found by the scan.
     pub manual: bool,
+    /// The client's own version (Antigravity's, not the fork's). `None` until a
+    /// full check has read it.
+    pub version: Option<ClientVersion>,
 }
 
 /// What the VPN measurement found, as the indicator draws it.
@@ -220,6 +225,8 @@ pub enum Event {
     /// `Some(what)` while an action runs, `None` when the queue drains. The UI
     /// dims the switches in between so a second click cannot queue a race.
     Busy(Option<String>),
+    /// What «Проверить» found changed since the check before it.
+    Checked(Box<CheckSummary>),
     Deactivated,
 }
 

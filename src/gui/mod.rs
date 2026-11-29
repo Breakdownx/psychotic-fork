@@ -37,6 +37,9 @@ pub struct App {
     worker: Worker,
     events: Receiver<Event>,
     status: Option<Status>,
+    /// What the last «Проверить» found changed; shown above the overview list
+    /// until the next check.
+    check: Option<ops::CheckSummary>,
 
     log: Journal,
     /// Ctrl+A over the journal. Our own, because egui's label selection is per
@@ -81,6 +84,7 @@ impl App {
             worker,
             events,
             status: None,
+            check: None,
             log: Journal::default(),
             log_all_selected: false,
             busy: None,
@@ -99,13 +103,26 @@ impl App {
     /// The update banner remains available above the main controls.
     fn update_banner(&self, ui: &mut egui::Ui) {
         let Some(rel) = &self.update else { return };
-        let label = format!("⬆  Доступна новая версия — {}", rel.display_version());
+        // Named as the fork's own: this is an update of this application, never
+        // of Desktop, IDE or CLI, whose versions the overview shows.
+        let label = format!(
+            "⬆  Доступна новая версия {} — {}",
+            update::FORK_NAME,
+            rel.display_version()
+        );
         let colors = theme::palette(ui);
         let btn = egui::Button::new(egui::RichText::new(label).color(colors.on_accent))
             .fill(colors.accent)
             .corner_radius(egui::CornerRadius::same(theme::RADIUS_SMALL))
             .min_size(egui::vec2(ui.available_width(), 32.0));
-        if ui.add(btn).clicked() {
+        if ui
+            .add(btn)
+            .on_hover_text(format!(
+                "Обновление самого анлокера (у вас {}). Версии Desktop, IDE и CLI оно не меняет.",
+                update::fork_title()
+            ))
+            .clicked()
+        {
             // Always /latest, never the tag URL from the API response: the point
             // is to land the user on whatever is newest when they click, not on
             // the release this process happened to see hours ago.
@@ -123,6 +140,7 @@ impl App {
                 Event::Log(level, line) => self.log.push(level, line),
                 Event::Status(status) => self.status = Some(*status),
                 Event::Busy(what) => self.busy = what,
+                Event::Checked(summary) => self.check = Some(*summary),
                 Event::Deactivated => {
                     self.busy = None;
                     self.screen = Screen::Deactivated;
@@ -245,7 +263,7 @@ fn without_source_location(msg: &str) -> &str {
 }
 
 fn title() -> String {
-    format!("Antigravity Unlocker {}", update::current_version())
+    format!("{} · Antigravity Unlocker", update::fork_title())
 }
 
 #[cfg(test)]

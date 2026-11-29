@@ -39,7 +39,10 @@ use crate::{background, dns, endpoint, legacy_proxy, patch_binary};
 
 mod protocol;
 
-pub use protocol::{Cap, Cmd, Event, InstallRow, Level, ProviderRow, State, Status, VpnSeen};
+pub use protocol::{
+    Cap, CheckSummary, ClientVersion, Cmd, Event, InstallRow, Level, ProviderRow, State, Status,
+    VpnSeen,
+};
 
 pub struct Worker {
     tx: Sender<Cmd>,
@@ -86,6 +89,13 @@ struct Ctx {
     /// would blank the switch back to "not checked yet" — which reads as the
     /// patch having come undone.
     patched_seen: HashMap<PathBuf, bool>,
+    /// The client versions the last deep pass read, per install - kept for the
+    /// same reason as `patched_seen`: a cheap refresh shows them without
+    /// starting `agy --version` again.
+    versions_seen: HashMap<PathBuf, ClientVersion>,
+    /// Every install the last deep pass found - each copy, not one per kind as
+    /// the rows - with its version. Taken by «Проверить» for its comparison.
+    clients_found: Option<Vec<crate::client_check::Found>>,
     /// Last VPN measurement. `egress::detect` drives PowerShell and is capped at
     /// a minute, so it is taken on the deep pass and after anything that could
     /// change it — never on a plain refresh.
@@ -179,6 +189,8 @@ fn run_worker(
         wake: Rc::from(wake),
         settings: Settings::load(),
         patched_seen: HashMap::new(),
+        versions_seen: HashMap::new(),
+        clients_found: None,
         vpn: None,
         last: None,
         dns_probe: (false, false),
@@ -249,7 +261,9 @@ fn run_worker(
             }
             Cmd::DeepRefresh => {
                 let _busy = ctx.busy_with("Проверка установок");
+                ctx.clients_found = None;
                 push_status(&mut ctx, Scan::Deep);
+                compare_with_last_check(&mut ctx);
             }
             Cmd::Set(cap, on) => {
                 let _busy = ctx.busy_with(cap.title());
@@ -653,9 +667,11 @@ fn read_status(ctx: &mut Ctx, deep: bool) -> Status {
     // there is nothing here for them to race over.
     let settings = &ctx.settings;
     let patched_seen = &ctx.patched_seen;
-    let (installs, watchdog, dns_probe, relay_outdated) =
+    let versions_seen = &ctx.versions_seen;
+    let ((installs, found), watchdog, dns_probe, relay_outdated) =
         std::thread::scope(|scope| {
-            let installs = scope.spawn(move || collect_installs(settings, deep, patched_seen));
+            let installs = scope
+                .spawn(move || collect_installs(settings, deep, patched_seen, versions_seen));
             let watchdog = scope.spawn(move || read_watchdog(admin));
             let dns_probe = scope.spawn(probe_dns);
             let relay_outdated = scope.spawn(background::relay_is_outdated);
@@ -667,6 +683,13 @@ fn read_status(ctx: &mut Ctx, deep: bool) -> Status {
             )
         });
     ctx.dns_probe = dns_probe;
+    if deep {
+        ctx.versions_seen = found
+            .iter()
+            .map(|f| (f.path.clone(), f.version.clone()))
+            .collect();
+        ctx.clients_found = Some(found);
+    }
 
     // macOS: an install left unpatched because its `.app` bundle is
     // App-Management protected is the one case where "пропатчены не все
@@ -883,11 +906,14 @@ const INSTALL_KINDS: [&str; 4] = [
     "Antigravity для VS Code",
 ];
 
+/// The rows of the paths list, and - on a deep pass - every install found with
+/// its client version, for «Проверить» to compare (`client_check`).
 fn collect_installs(
     settings: &Settings,
     deep: bool,
     seen: &HashMap<PathBuf, bool>,
-) -> Vec<InstallRow> {
+    versions: &HashMap<PathBuf, ClientVersion>,
+) -> (Vec<InstallRow>, Vec<crate::client_check::Found>) {
     // A path the user pointed at wins over one the scan found: pointing at it is
     // what they do when the scan picked the wrong copy.
     let mut chosen: Vec<(PathBuf, bool)> = settings
@@ -913,29 +939,54 @@ fn collect_installs(
                 patched: None,
                 manual,
                 path: Some(path),
+                version: None,
             },
             None => InstallRow {
                 label,
                 patched: None,
                 manual: false,
                 path: None,
+                version: None,
             },
         });
     }
     // Anything the user pointed at that does not answer to one of the three
     // names still gets a row - it is theirs, and dropping it silently would look
     // like the pencil did nothing.
-    for (path, manual) in chosen {
-        if !manual || rows.iter().any(|r| r.path.as_ref() == Some(&path)) {
+    for (path, manual) in &chosen {
+        if !manual || rows.iter().any(|r| r.path.as_ref() == Some(path)) {
             continue;
         }
         rows.push(InstallRow {
-            label: crate::installs::install_label(&path),
+            label: crate::installs::install_label(path),
             patched: None,
             manual: true,
-            path: Some(path),
+            path: Some(path.clone()),
+            version: None,
         });
     }
+
+    // Every copy, not only the one per kind the rows show: two IDEs are two
+    // installs to compare. Cheap file reads, plus `agy --version` for the CLI.
+    // A path the user added by hand stays in the settings after the install
+    // is deleted, and the label of a folder that is not there is a guess: it is
+    // no install found, whatever its row still shows.
+    let found: Vec<crate::client_check::Found> = if deep {
+        chosen
+            .iter()
+            .filter(|(path, _)| path.is_dir())
+            .map(|(path, _)| {
+                let kind = crate::installs::install_label(path);
+                crate::client_check::Found {
+                    kind,
+                    path: path.clone(),
+                    version: crate::client_check::read(path, kind),
+                }
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
 
     for row in &mut rows {
         let Some(path) = row.path.clone() else {
@@ -951,8 +1002,45 @@ fn collect_installs(
         } else {
             row.patched = seen.get(&path).copied();
         }
+        row.version = if deep {
+            found.iter().find(|f| f.path == path).map(|f| f.version.clone())
+        } else {
+            versions.get(&path).cloned()
+        };
     }
-    rows
+    (rows, found)
+}
+
+/// «Что изменилось с прошлой проверки?»: compares what the deep pass of
+/// «Проверить» just found with the snapshot of the previous check, saves the
+/// new one and hands the summary to the window.
+///
+/// Only after a pass that finished: `clients_found` is cleared before it and
+/// set at its end, so a check that never got there leaves the old snapshot
+/// untouched.
+fn compare_with_last_check(ctx: &mut Ctx) {
+    let Some(found) = ctx.clients_found.take() else {
+        return;
+    };
+    let now_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let previous = crate::client_check::load();
+    let (mut summary, snapshot) = crate::client_check::compare(
+        previous.as_ref(),
+        &found,
+        now_unix,
+        &crate::client_check::local_label(),
+    );
+    if !crate::client_check::save(&snapshot) {
+        summary.save_failed = true;
+        ctx.log(
+            Level::Warn,
+            "Не удалось сохранить результат проверки: следующая проверка сравнит с предыдущим снимком.",
+        );
+    }
+    let _ = ctx.events.send(Event::Checked(Box::new(summary)));
+    (ctx.wake)();
 }
 
 // ---------------------------------------------------------------------------
@@ -1829,6 +1917,8 @@ mod tests {
             wake: Rc::new(|| {}),
             settings: Settings::load(),
             patched_seen: HashMap::new(),
+            versions_seen: HashMap::new(),
+            clients_found: None,
             vpn: Some(VpnSeen::None),
             last: None,
             dns_probe: (false, false),
@@ -1911,5 +2001,124 @@ mod tests {
             dns_state(true, true, true, Some(VpnSeen::CarryingClient), true, true),
             State::On
         );
+    }
+
+    /// «Проверить» end to end, through the worker exactly as the window drives
+    /// it: the real Desktop/CLI of this machine plus a stand-in IDE added by
+    /// hand, with the data folder (settings, snapshot) in a temp dir.
+    ///
+    ///     cargo test the_check_button_end_to_end -- --ignored --nocapture
+    #[test]
+    #[ignore = "scans this machine's real installs and sets XDG_DATA_HOME; run alone"]
+    fn the_check_button_end_to_end() {
+        use crate::client_check::{FIRST_CHECK, NO_CHANGES};
+        use std::time::Duration;
+
+        let root = std::env::temp_dir().join(format!("ag_check_e2e_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let data = root.join("data");
+        let ide = root.join("Antigravity IDE");
+        std::fs::create_dir_all(ide.join("resources/app/out")).unwrap();
+        let set_ide = |text: &str| std::fs::write(ide.join("resources/app/package.json"), text).unwrap();
+        set_ide(r#"{"version":"2.35.1"}"#);
+        std::env::set_var("XDG_DATA_HOME", &data);
+        let settings = Settings {
+            auto_patch: false,
+            patch_declined: true,
+            manual_paths: vec![ide.clone()],
+            ..Settings::default()
+        };
+        assert!(settings.save());
+        let snapshot = data.join("agunlocker/client_snapshot.json");
+
+        // One window: a worker, its startup scan, then the button.
+        struct Window {
+            worker: Worker,
+            events: Receiver<Event>,
+        }
+        let open = || {
+            let (tx, events) = mpsc::channel();
+            let worker = spawn(tx, Box::new(|| {}));
+            Window { worker, events }
+        };
+        let press = |w: &Window| -> (CheckSummary, Status) {
+            w.worker.send(Cmd::DeepRefresh);
+            let mut status = None;
+            loop {
+                match w.events.recv_timeout(Duration::from_secs(120)).expect("worker answers") {
+                    Event::Status(s) => status = Some(*s),
+                    Event::Checked(c) => {
+                        let summary = *c;
+                        for l in &summary.lines {
+                            println!("  [{:?}] {}", l.tone, l.text);
+                        }
+                        if let Some(at) = &summary.previous_check {
+                            println!("  Время предыдущей проверки: {at}");
+                        }
+                        return (summary, status.expect("a status before the summary"));
+                    }
+                    _ => {}
+                }
+            }
+        };
+        let texts = |s: &CheckSummary| s.lines.iter().map(|l| l.text.clone()).collect::<Vec<_>>();
+        let ide_row = |st: &Status| {
+            st.installs
+                .iter()
+                .find(|r| r.path.as_ref() == Some(&ide))
+                .expect("IDE row")
+                .version
+                .clone()
+        };
+
+        println!("1. Первая проверка");
+        let w = open();
+        // The startup scan is not a check: it writes no snapshot.
+        std::thread::sleep(Duration::from_secs(3));
+        assert!(!snapshot.exists(), "only «Проверить» writes the snapshot");
+        let (s, st) = press(&w);
+        assert_eq!(texts(&s), [FIRST_CHECK]);
+        assert_eq!(ide_row(&st), Some(ClientVersion::Known("2.35.1".into())));
+        let saved = std::fs::read_to_string(&snapshot).unwrap();
+        println!("{saved}");
+        assert!(saved.contains("2.35.1"));
+
+        println!("2. Повторная проверка без изменений");
+        let (s, _) = press(&w);
+        assert_eq!(texts(&s), [NO_CHANGES]);
+        assert!(s.previous_check.is_some());
+        w.worker.send(Cmd::Stop);
+
+        println!("3. Перезапуск, затем обновилась только IDE");
+        set_ide(r#"{"version":"2.35.2"}"#);
+        let w = open();
+        std::thread::sleep(Duration::from_secs(3));
+        let before_press = std::fs::read_to_string(&snapshot).unwrap();
+        let (s, _) = press(&w);
+        assert_ne!(before_press, std::fs::read_to_string(&snapshot).unwrap());
+        assert_eq!(texts(&s), ["Обновилась только IDE · 2.35.1 → 2.35.2"]);
+
+        println!("4. Ошибка чтения версии IDE");
+        set_ide("{ broken");
+        let (s, st) = press(&w);
+        assert_eq!(
+            texts(&s),
+            [NO_CHANGES, "Версию IDE прочитать не удалось · для сравнения сохранена 2.35.2"]
+        );
+        assert_eq!(ide_row(&st), Some(ClientVersion::Unreadable));
+        assert!(std::fs::read_to_string(&snapshot).unwrap().contains("2.35.2"));
+
+        println!("5. Понижение версии IDE");
+        set_ide(r#"{"version":"2.35.1"}"#);
+        let (s, _) = press(&w);
+        assert_eq!(texts(&s), ["Версия IDE изменилась · 2.35.2 → 2.35.1"]);
+
+        println!("6. IDE удалена");
+        std::fs::remove_dir_all(&ide).unwrap();
+        let (s, _) = press(&w);
+        assert_eq!(texts(&s), ["IDE больше не обнаружена"]);
+        w.worker.send(Cmd::Stop);
+
+        std::fs::remove_dir_all(&root).ok();
     }
 }

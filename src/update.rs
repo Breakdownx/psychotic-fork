@@ -41,12 +41,50 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_BODY: usize = 256 * 1024;
 
-/// The version this binary shipped as, in the form the release tags use.
+/// What this application calls itself next to its version, so the fork's own
+/// number is never read as the version of an Antigravity client.
+pub const FORK_NAME: &str = "Psychotic Fork";
+
+/// The fork's own version: the package version in Cargo.toml, nothing else.
 ///
-/// Cargo supplies the three-part package version. A release built with a
-/// fourth component gets its full tag (e.g. `2.12.2_3`) from build.rs.
+/// Since 1.0.0 it is independent of Antigravity's numbering - Psychotic Fork
+/// 1.0.0 finds Antigravity IDE 2.35.2 just as well, and the next fix of the
+/// fork is 1.0.1. The release tag is `v<this>` (checked by both workflows).
 pub fn current_version() -> &'static str {
-    option_env!("AG_FULL_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"))
+    env!("CARGO_PKG_VERSION")
+}
+
+/// «Psychotic Fork 1.0.0» - the window title, the reports, the update line.
+pub fn fork_title() -> String {
+    format!("{FORK_NAME} {}", current_version())
+}
+
+/// Releases published before this moment belong to the old numbering, which
+/// followed Antigravity (2.35.2, 2.35.1_1, ...). Numerically every one of them
+/// is above 1.0.0, so without this a 1.x build would offer v2.35.2 as an update
+/// - from a cached check, or from `/latest` before 1.0.0 is up. After the last
+/// old release (v2.35.2, 2026-11-27 15:02 UTC) and before the first new one.
+const OWN_NUMBERING_SINCE: &str = "2026-11-28T00:00:00Z";
+
+/// Whether `release` is from the series before the fork's own numbering.
+///
+/// By publication date rather than by the shape of the number: the fork will
+/// one day reach 2.x itself, and a date cannot collide with a future version.
+/// GitHub's timestamps are fixed-width UTC (`YYYY-MM-DDTHH:MM:SSZ`), so they
+/// compare as strings. A release without a date is judged by its number.
+fn is_legacy_release(release: &ReleaseInfo) -> bool {
+    release
+        .published_at
+        .as_deref()
+        .is_some_and(|at| at.trim() < OWN_NUMBERING_SINCE)
+}
+
+/// The update rule with the running version passed in, so it can be tested
+/// against versions other than the one this test binary was built as.
+fn is_update_for(release: &ReleaseInfo, current: &str) -> bool {
+    !release.draft
+        && !is_legacy_release(release)
+        && is_newer_version(&release.tag_name, current)
 }
 
 /// Information about a GitHub release asset.
@@ -78,9 +116,10 @@ pub struct ReleaseInfo {
 }
 
 impl ReleaseInfo {
-    /// Returns true if this release is strictly newer than the currently running binary.
+    /// Returns true if this release is an update for the running binary: of the
+    /// fork's own numbering and strictly newer.
     pub fn is_newer_than_current(&self) -> bool {
-        is_newer_version(&self.tag_name, current_version())
+        is_update_for(self, current_version())
     }
 
     /// Strips leading 'v' / 'V' and whitespace from tag name for display.
@@ -101,8 +140,10 @@ struct CachedCheck {
 /// Returns the path to the update check cache file in the system temp directory.
 fn cache_path() -> PathBuf {
     // Per repository: a check cached against another one must not be offered.
+    // `_v1`: the fork's own numbering. A check cached by a 2.35.x build is not
+    // read back as if it had been made for this one.
     std::env::temp_dir().join(format!(
-        "ag_unlocker_update_cache_{}.json",
+        "ag_unlocker_update_cache_v1_{}.json",
         RELEASES_REPO.replace(['/', '\\'], "_")
     ))
 }
@@ -408,6 +449,64 @@ mod tests {
         assert!(!is_newer_version("v2.11.0", "2.11.0"));
         assert!(!is_newer_version("2.11.0_1", "2.11.0_4"));
         assert!(!is_newer_version("2.10.0", "2.11.0"));
+    }
+
+    fn release(tag: &str, published_at: Option<&str>) -> ReleaseInfo {
+        ReleaseInfo {
+            tag_name: tag.to_string(),
+            html_url: String::new(),
+            name: None,
+            body: None,
+            published_at: published_at.map(str::to_string),
+            prerelease: false,
+            draft: false,
+            assets: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn the_fork_version_is_the_package_version() {
+        assert_eq!(current_version(), env!("CARGO_PKG_VERSION"));
+        assert_eq!(fork_title(), format!("Psychotic Fork {}", env!("CARGO_PKG_VERSION")));
+    }
+
+    #[test]
+    fn a_fix_of_the_fork_is_an_update_for_1_0_0() {
+        assert!(is_newer_version("v1.0.1", "1.0.0"));
+        assert!(is_newer_version("v1.1.0", "1.0.0"));
+        assert!(!is_newer_version("v1.0.0", "1.0.0"));
+        assert!(is_update_for(&release("v1.0.1", Some("2026-12-02T10:00:00Z")), "1.0.0"));
+        assert!(is_update_for(&release("v1.0.1", None), "1.0.0"));
+        assert!(!is_update_for(&release("v1.0.0", Some("2026-12-01T10:00:00Z")), "1.0.0"));
+    }
+
+    #[test]
+    fn the_old_numbering_is_never_an_update_for_the_new_one() {
+        // Numerically above 1.0.0, published before the switch.
+        for (tag, at) in [
+            ("v2.35.2", "2026-11-27T15:02:59Z"),
+            ("v2.35.1_1", "2026-11-25T19:21:49Z"),
+            ("v2.35.1", "2026-11-25T18:27:25Z"),
+        ] {
+            assert!(is_newer_version(tag, "1.0.0"), "{tag}");
+            assert!(!is_update_for(&release(tag, Some(at)), "1.0.0"), "{tag}");
+        }
+        // The fork's own 2.x, one day, is an update again.
+        assert!(is_update_for(&release("v2.0.0", Some("2028-01-01T00:00:00Z")), "1.9.3"));
+    }
+
+    #[test]
+    fn a_draft_is_not_offered() {
+        let mut rel = release("v1.0.1", Some("2026-12-02T10:00:00Z"));
+        rel.draft = true;
+        assert!(!is_update_for(&rel, "1.0.0"));
+    }
+
+    /// Why the release notes of 1.0.0 tell 2.35.x users to download it by
+    /// hand: the check built into 2.35.2 compares numbers only.
+    #[test]
+    fn the_check_in_2_35_2_reads_1_0_0_as_older() {
+        assert!(!is_newer_version("v1.0.0", "2.35.2"));
     }
 
     #[test]

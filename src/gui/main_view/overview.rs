@@ -3,8 +3,9 @@
 use eframe::egui;
 
 use super::install_status::{install_name, patch_label, scanning, status_color};
+use crate::client_check::Tone;
 use crate::gui::{theme, widgets, App};
-use crate::ops::{Cmd, InstallRow};
+use crate::ops::{CheckSummary, ClientVersion, Cmd, InstallRow};
 
 pub(super) fn overview(app: &mut App, ui: &mut egui::Ui) {
     let colors = theme::palette(ui);
@@ -52,6 +53,8 @@ pub(super) fn overview(app: &mut App, ui: &mut egui::Ui) {
     .clicked()
     {
         app.busy = Some("Проверка установок".into());
+        // The old summary would read as this check's answer until it lands.
+        app.check = None;
         app.worker.send(Cmd::DeepRefresh);
     }
     ui.add_space(5.0);
@@ -59,6 +62,10 @@ pub(super) fn overview(app: &mut App, ui: &mut egui::Ui) {
         scanning(ui);
         return;
     };
+    if let Some(summary) = &app.check {
+        check_summary(ui, summary);
+        ui.add_space(8.0);
+    }
     installation_list(ui, &status.installs);
     if let Some(note) = status.app_management_note() {
         ui.add_space(8.0);
@@ -124,6 +131,56 @@ fn paint_overview_banner(ui: &egui::Ui, rect: egui::Rect, colors: &theme::Palett
     ));
 }
 
+/// «Что изменилось с прошлой проверки?» - a line per change, above the list.
+fn check_summary(ui: &mut egui::Ui, summary: &CheckSummary) {
+    let colors = theme::palette(ui);
+    widgets::card(ui, |ui| {
+        ui.spacing_mut().item_spacing.y = 4.0;
+        ui.label(
+            egui::RichText::new("Что изменилось с прошлой проверки?")
+                .size(13.0)
+                .color(colors.muted),
+        );
+        for line in &summary.lines {
+            let color = match line.tone {
+                Tone::Updated | Tone::Appeared => colors.accent_text,
+                Tone::Changed | Tone::Gone | Tone::Unreadable => colors.warn,
+                Tone::First | Tone::Unchanged => colors.text,
+            };
+            ui.horizontal_wrapped(|ui| {
+                widgets::dot(ui, color);
+                ui.label(egui::RichText::new(&line.text).size(14.0).color(color));
+            });
+        }
+        // The time of the check compared with - when a client changed is not
+        // known, only that it had not yet by then.
+        if let Some(at) = &summary.previous_check {
+            ui.label(
+                egui::RichText::new(format!("Время предыдущей проверки: {at}"))
+                    .size(12.0)
+                    .color(colors.muted),
+            );
+        }
+        if summary.save_failed {
+            ui.label(
+                egui::RichText::new(
+                    "Результат не сохранён: следующая проверка сравнит с предыдущим снимком.",
+                )
+                .size(12.0)
+                .color(colors.warn),
+            );
+        }
+    });
+}
+
+/// The client's own version beside its name - Antigravity's, never the fork's.
+fn version_label(row: &InstallRow, colors: &theme::Palette) -> Option<(String, egui::Color32)> {
+    match row.version.as_ref()? {
+        ClientVersion::Known(v) => Some((format!("версия {v}"), colors.muted)),
+        ClientVersion::Unreadable => Some(("версию прочитать не удалось".into(), colors.warn)),
+    }
+}
+
 fn installation_list(ui: &mut egui::Ui, rows: &[InstallRow]) {
     let colors = theme::palette(ui);
     let mut found = rows.iter().filter(|row| row.path.is_some()).peekable();
@@ -150,6 +207,14 @@ fn installation_list(ui: &mut egui::Ui, rows: &[InstallRow]) {
                 let label = ui.label(egui::RichText::new(install_name(row)).size(15.0).strong());
                 if let Some(path) = &row.path {
                     label.on_hover_text(path.display().to_string());
+                }
+                if let Some((text, color)) = version_label(row, colors) {
+                    let version = ui.label(egui::RichText::new(text).size(13.0).color(color));
+                    if row.version == Some(ClientVersion::Unreadable) {
+                        version.on_hover_text(
+                            "Для сравнения при следующей проверке сохранено последнее известное значение.",
+                        );
+                    }
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let color = status_color(row.patched, colors);
@@ -178,7 +243,7 @@ fn installation_list(ui: &mut egui::Ui, rows: &[InstallRow]) {
 mod tests {
     use super::installation_list;
     use crate::gui::theme;
-    use crate::ops::InstallRow;
+    use crate::ops::{ClientVersion, InstallRow};
     use eframe::egui;
 
     #[test]
@@ -189,6 +254,7 @@ mod tests {
             path: path.map(PathBuf::from),
             patched,
             manual: false,
+            version: None,
         };
         let rows = [
             row("Antigravity 2.0", Some("Desktop"), Some(false)),
@@ -226,5 +292,53 @@ mod tests {
         assert!(drawn_text(&rows[2..3])
             .iter()
             .any(|s| s == "Установки Antigravity не найдены."));
+
+        // The client's version sits between its name and its patch status; a
+        // version that could not be read says so in that same row.
+        let mut versioned = rows.clone();
+        versioned[0].version = Some(ClientVersion::Known("2.35.2".into()));
+        versioned[1].version = Some(ClientVersion::Unreadable);
+        let labels = drawn_text(&versioned);
+        let position = |label: &str| labels.iter().position(|s| s == label).unwrap();
+        assert_eq!(
+            position("Antigravity · настольное приложение") + 1,
+            position("версия 2.35.2")
+        );
+        assert_eq!(position("версия 2.35.2") + 1, position("Патч не подтверждён"));
+        assert_eq!(position("Antigravity CLI") + 1, position("версию прочитать не удалось"));
+    }
+
+    #[test]
+    fn the_check_summary_is_drawn_line_by_line() {
+        use crate::client_check::{Line, Summary, Tone};
+        let summary = Summary {
+            lines: vec![Line {
+                tone: Tone::Updated,
+                text: "Обновилась только IDE · 2.35.1 → 2.35.2".into(),
+            }],
+            previous_check: Some("30.11 в 14:05".into()),
+            save_failed: false,
+        };
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let output = ctx.run_ui(Default::default(), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| super::check_summary(ui, &summary));
+        });
+        let labels: Vec<String> = output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+                _ => None,
+            })
+            .collect();
+        output.drop_without_applying_deltas();
+        for want in [
+            "Что изменилось с прошлой проверки?",
+            "Обновилась только IDE · 2.35.1 → 2.35.2",
+            "Время предыдущей проверки: 30.11 в 14:05",
+        ] {
+            assert!(labels.iter().any(|s| s == want), "{want} not in {labels:?}");
+        }
     }
 }

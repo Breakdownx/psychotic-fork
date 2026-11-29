@@ -13,7 +13,7 @@ on:
   workflow_dispatch:
     inputs:
       release:
-        description: "Attach the exe to the GitHub release for this tag (e.g. v2.35.2). Empty = workflow artifact only."
+        description: "Attach the exe to the GitHub release for this tag (e.g. v1.0.0). Empty = workflow artifact only."
         required: false
         default: ""
 
@@ -45,31 +45,24 @@ jobs:
         with:
           key: windows
 
-      # The version the exe is named after and reports. Two shapes of tag:
-      # v2.35.1 - the release that goes with Antigravity 2.35.1, the version in
-      # Cargo.toml - and v2.35.1_1, _2, ... - fixes of the unlocker in between,
-      # Cargo.toml unchanged. The full version reaches the binary (window title,
-      # --status, update check) through AG_FULL_VERSION (build.rs). Without a tag
-      # the Cargo.toml version is used as it stands.
+      # The version the exe is named after and reports: the fork's own, from
+      # Cargo.toml (1.0.0, 1.0.1, ...). A tag has to be exactly v<version>; the
+      # 2.35.x scheme with _1, _2 for fixes and its AG_FULL_VERSION override is
+      # gone since 1.0.0.
       - name: Version
         id: ver
         env:
           TAG: ${{ inputs.release != '' && inputs.release || (github.ref_type == 'tag' && github.ref_name || '') }}
         run: |
           $cargo = (Select-String -Path Cargo.toml -Pattern '^version = "(.*)"' -List).Matches[0].Groups[1].Value
-          $full = $cargo
-          if ($env:TAG) {
-            $full = $env:TAG -replace '^v', ''
-            if ($full -ne $cargo -and $full -notmatch ('^' + [regex]::Escape($cargo) + '_\d+$')) {
-              Write-Output "::error::Тег $env:TAG не подходит к версии $cargo из Cargo.toml: нужен v$cargo или v${cargo}_<число> (например v${cargo}_1). Для новой версии Antigravity поднимите version в Cargo.toml (и Cargo.lock)."
-              exit 1
-            }
-            "AG_FULL_VERSION=$full" >> $env:GITHUB_ENV
+          if ($env:TAG -and $env:TAG -ne "v$cargo") {
+            Write-Output "::error::Тег $env:TAG не подходит к версии $cargo из Cargo.toml: нужен v$cargo. Для нового выпуска поднимите version в Cargo.toml (и Cargo.lock: cargo update -p ag_unlocker)."
+            exit 1
           }
           "cargo=$cargo" >> $env:GITHUB_OUTPUT
-          "full=$full" >> $env:GITHUB_OUTPUT
-          "exe=AG_$full.exe" >> $env:GITHUB_OUTPUT
-          Write-Output "[INFO] Версия пакета: $cargo, версия сборки: $full"
+          "full=$cargo" >> $env:GITHUB_OUTPUT
+          "exe=AG_$cargo.exe" >> $env:GITHUB_OUTPUT
+          Write-Output "[INFO] Версия Psychotic Fork: $cargo"
 
       # No RUSTFLAGS on this step, on purpose: it would replace
       # target.x86_64-pc-windows-msvc.rustflags from .cargo/config.toml and the
@@ -194,8 +187,8 @@ jobs:
           if ($run.Code -ne 2) {
             Write-Output "::warning::--status вернул $($run.Code) - на раннере нашлась установка Antigravity, ожидался код 2."
           }
-          if ($run.Out -notmatch ('Antigravity Unlocker\s+' + [regex]::Escape('${{ steps.ver.outputs.full }}'))) {
-            Write-Output "::error::Отчёт --status не начинается с версии ${{ steps.ver.outputs.full }}."
+          if ($run.Out -notmatch ('Psychotic Fork\s+' + [regex]::Escape('${{ steps.ver.outputs.full }}'))) {
+            Write-Output "::error::Отчёт --status не начинается с версии Psychotic Fork ${{ steps.ver.outputs.full }}."
             exit 1
           }
           Write-Output "[INFO] exe запускается и отвечает на --version и --status."
@@ -238,7 +231,7 @@ jobs:
           gh release view $env:TAG --repo $env:GITHUB_REPOSITORY *> $null
           if ($LASTEXITCODE -ne 0) {
             gh release create $env:TAG --repo $env:GITHUB_REPOSITORY --verify-tag `
-              --title "Antigravity Unlocker $env:VERSION" --notes-file .github/release-notes.md
+              --title "Psychotic Fork $env:VERSION" --notes-file .github/release-notes.md
             if ($LASTEXITCODE -ne 0) {
               Write-Output "[INFO] Релиз $env:TAG не создан - вероятно, его только что создал workflow macOS. Добавляю файл."
             }

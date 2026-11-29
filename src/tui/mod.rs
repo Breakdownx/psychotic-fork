@@ -260,6 +260,11 @@ impl App {
                 Event::Status(s) => self.status = Some(*s),
                 Event::Busy(what) => self.busy = what,
                 Event::Deactivated => self.busy = None,
+                Event::Checked(summary) => {
+                    for line in &summary.lines {
+                        self.log.push(Level::Info, line.text.clone());
+                    }
+                }
             }
             any = true;
         }
