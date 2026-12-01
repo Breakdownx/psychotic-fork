@@ -16,7 +16,7 @@ use journal::journal;
 use overview::overview;
 use theme_controls::theme_toggle;
 
-pub(super) use google_access::refused_at_check;
+pub(super) use google_access::evidence;
 pub(super) use installations::path_dialog;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]

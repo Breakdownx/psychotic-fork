@@ -294,7 +294,7 @@ impl App {
         let RouteCheck::Done { report, .. } = &self.route else {
             return;
         };
-        let advice = report.advice_when(main_view::refused_at_check(self));
+        let advice = report.advice_for(&main_view::evidence(self));
         let lines = report.lines();
         let level = if advice.ok { ops::Level::Ok } else { ops::Level::Warn };
         self.log.push(level, format!("Маршрут к Google: {}", advice.title));

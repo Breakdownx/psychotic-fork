@@ -202,6 +202,22 @@ pub enum Verdict {
     Fine { country: Option<String> },
 }
 
+/// What Antigravity's own log says about the time of the check: the only
+/// first-hand signal of the address its requests reach Google from. The exit
+/// this module measures is Cloudflare's view of the general internet exit,
+/// and a router that sends Google AI domains through another tunnel (the
+/// owner's MikroTik, 2026-12-01: Google via KZ, Antigravity and Gemini via
+/// NL) makes the two differ - so the log outranks the probe for Antigravity.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Evidence {
+    /// An unanswered region refusal from about the time of the check.
+    pub refused: bool,
+    /// A model answer newer than any refusal, close to the check.
+    pub answered: bool,
+    /// The country Google itself named in a refusal ("Detected location").
+    pub detected: Option<String>,
+}
+
 /// What to tell the user about a verdict.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Advice {
@@ -297,12 +313,31 @@ impl Report {
         }
     }
 
-    /// The advice, given whether Google refused the client around the time of
-    /// the check. A clean route under live refusals is not "в порядке": the
-    /// request reached Google from the measured exit and the API answered that
-    /// address with the region error, so the exit is what has to change.
-    pub fn advice_when(&self, refused: bool) -> Advice {
+    /// The advice, read together with what Antigravity's log says. A clean
+    /// route under live refusals is not "в порядке", and a probe exit Google
+    /// refuses is not an alarm while Antigravity's model answers: its requests
+    /// then leave another way than the probe's.
+    pub fn advice_for(&self, ev: &Evidence) -> Advice {
         let restart = "затем перезапустите Antigravity: уже открытые соединения остаются на старом маршруте";
+        let general = |c: &Option<String>| match (c, self.vpn_default) {
+            (Some(c), true) => format!(
+                "Общий выход в интернет по данным Cloudflare — {}, через VPN на этом компьютере.",
+                country_text(c)
+            ),
+            (Some(c), false) => format!(
+                "Общий выход в интернет по данным Cloudflare — {}. VPN на этом компьютере не \
+                 найден: трафик заворачивает роутер или другое устройство в сети.",
+                country_text(c)
+            ),
+            (None, _) => "Общий выход в интернет определить не удалось.".to_string(),
+        };
+        let separate = "Домены Antigravity и Gemini роутер может направлять отдельно от остального \
+                        интернета, и тогда их адрес выхода другой.";
+        let detected = ev
+            .detected
+            .as_ref()
+            .map(|c| format!(" Google сам определил регион: {}.", country_text(c)))
+            .unwrap_or_default();
         match self.verdict() {
             Verdict::Ipv6Bypass { iface, confirmed } => Advice {
                 ok: false,
@@ -335,6 +370,14 @@ impl Report {
                     }
                 ),
             },
+            Verdict::BlockedExit { country, .. } if ev.answered && !ev.refused => Advice {
+                ok: true,
+                title: "Antigravity работает".into(),
+                detail: format!(
+                    "Модель Antigravity отвечает. {} {separate}",
+                    general(&Some(country))
+                ),
+            },
             Verdict::BlockedExit {
                 family,
                 country,
@@ -343,15 +386,15 @@ impl Report {
                 let place = country_text(&country);
                 let mut detail = if self.vpn_default {
                     format!(
-                        "По {} вы выходите в интернет из страны {place}, а там Google недоступен. \
-                         Выберите сервер VPN в другой стране, {restart}.",
+                        "По {} общий выход в интернет (по данным Cloudflare) — {place}, а там \
+                         Google недоступен. Выберите сервер VPN в другой стране, {restart}.",
                         family.label()
                     )
                 } else {
                     format!(
-                        "VPN на этом компьютере не найден, а по {} вы выходите в интернет из \
-                         страны {place}. Включите VPN. Если VPN настроен на роутере, трафик к \
-                         Google в него не попадает.",
+                        "VPN на этом компьютере не найден, а по {} общий выход в интернет (по \
+                         данным Cloudflare) — {place}. Включите VPN. Если VPN настроен на \
+                         роутере, трафик к Google в него не попадает.",
                         family.label()
                     )
                 };
@@ -362,6 +405,7 @@ impl Report {
                         country_text(&other)
                     ));
                 }
+                detail.push_str(&detected);
                 Advice {
                     ok: false,
                     title: format!("Выход в интернет — {place}"),
@@ -375,44 +419,30 @@ impl Report {
                          Проверьте подключение к интернету и VPN."
                     .into(),
             },
-            Verdict::Fine { country } if refused => Advice {
+            Verdict::Fine { country } if ev.refused => Advice {
                 ok: false,
                 title: "API Google отдаёт ошибку на ваш адрес".into(),
                 detail: format!(
-                    "Мимо VPN ничего не уходит: {}. Но API Google отвечает на этот адрес ошибкой \
-                     «User location is not supported». Подключитесь к серверу VPN в другой стране, \
+                    "Мимо VPN на этом компьютере ничего не уходит, но API Google отвечает \
+                     запросам Antigravity ошибкой «User location is not supported».{detected} {} \
+                     {separate} Подключите запросы Antigravity к серверу VPN в другой стране, \
                      {restart}.",
-                    match (&country, self.vpn_default) {
-                        (Some(c), true) => format!(
-                            "запросы Antigravity идут через VPN на этом компьютере и выходят в \
-                             интернет из страны {}",
-                            country_text(c)
-                        ),
-                        (Some(c), false) => format!(
-                            "запросы Antigravity выходят в интернет из страны {} через роутер или \
-                             другое устройство в сети",
-                            country_text(c)
-                        ),
-                        (None, _) => "страну выхода определить не удалось".to_string(),
-                    }
+                    general(&country)
                 ),
+            },
+            Verdict::Fine { country } if ev.answered => Advice {
+                ok: true,
+                title: "Antigravity работает".into(),
+                detail: format!("Модель Antigravity отвечает. {} {separate}", general(&country)),
             },
             Verdict::Fine { country } => Advice {
                 ok: true,
                 title: "Маршрут к Google в порядке".into(),
-                detail: match (&country, self.vpn_default) {
-                    (Some(c), true) => format!(
-                        "Запросы к Google идут через VPN и выходят в интернет из страны {}.",
-                        country_text(c)
-                    ),
-                    (Some(c), false) => format!(
-                        "Запросы к Google выходят в интернет из страны {}. VPN на этом компьютере \
-                         не найден — трафик заворачивает роутер или другое устройство в сети.",
-                        country_text(c)
-                    ),
-                    (None, _) => "Мимо VPN ничего не идёт, но страну выхода определить не удалось."
-                        .to_string(),
-                },
+                detail: format!(
+                    "Мимо VPN ничего не уходит. {} Работает ли Antigravity, будет видно после \
+                     первого запроса к модели.",
+                    general(&country)
+                ),
             },
         }
     }
@@ -456,8 +486,11 @@ fn side_line(s: &Side) -> String {
         Path::Direct(i) => format!("напрямую через {i}"),
     };
     let exit = match (&s.exit, s.exit_elsewhere) {
-        (Some(c), false) => format!(", выход — {}", country_text(c)),
-        (Some(c), true) => format!(", выход — {} (по другому маршруту)", country_text(c)),
+        (Some(c), false) => format!(", выход в интернет (Cloudflare) — {}", country_text(c)),
+        (Some(c), true) => format!(
+            ", выход в интернет (Cloudflare) — {}, по другому маршруту",
+            country_text(c)
+        ),
         (None, _) if s.path.reachable() => ", страну выхода определить не удалось".to_string(),
         (None, _) => String::new(),
     };
@@ -743,6 +776,64 @@ mod tests {
         }
     }
 
+    fn refused() -> Evidence {
+        Evidence {
+            refused: true,
+            ..Evidence::default()
+        }
+    }
+
+    fn answered() -> Evidence {
+        Evidence {
+            answered: true,
+            ..Evidence::default()
+        }
+    }
+
+    #[test]
+    fn a_working_antigravity_outranks_the_cloudflare_exit() {
+        // Measured 2026-12-01: the router sends Google via KZ and Antigravity
+        // via NL, so Cloudflare sees KZ while the model answers.
+        let r = report(
+            false,
+            side(Family::V4, direct("en0"), Some("KZ")),
+            side(Family::V6, Path::NoRoute, None),
+            vec![],
+        );
+        let a = r.advice_for(&answered());
+        assert!(a.ok);
+        assert_eq!(a.title, "Antigravity работает");
+        assert!(a.detail.contains("Общий выход в интернет по данным Cloudflare — Казахстан (KZ)"));
+        assert!(a.detail.contains("отдельно"));
+        // A probe exit Google refuses is not an alarm while the model answers.
+        let ru = report(
+            false,
+            side(Family::V4, direct("en0"), Some("RU")),
+            side(Family::V6, Path::NoRoute, None),
+            vec![],
+        );
+        assert_eq!(ru.advice_for(&answered()).title, "Antigravity работает");
+        assert!(!ru.advice_for(&Evidence::default()).ok);
+    }
+
+    #[test]
+    fn a_refusal_names_the_region_google_detected() {
+        let r = report(
+            false,
+            side(Family::V4, direct("en0"), Some("KZ")),
+            side(Family::V6, Path::NoRoute, None),
+            vec![],
+        );
+        let a = r.advice_for(&Evidence {
+            refused: true,
+            answered: false,
+            detected: Some("RU".into()),
+        });
+        assert_eq!(a.title, "API Google отдаёт ошибку на ваш адрес");
+        assert!(a.detail.contains("Google сам определил регион: Россия (RU)"));
+        assert!(a.detail.contains("по данным Cloudflare — Казахстан (KZ)"));
+    }
+
     fn tunnel(n: &str) -> Path {
         Path::Tunnel(n.into())
     }
@@ -766,7 +857,7 @@ mod tests {
                 confirmed: false
             }
         );
-        assert!(r.advice_when(false).detail.contains("::/0"));
+        assert!(r.advice_for(&Evidence::default()).detail.contains("::/0"));
     }
 
     #[test]
@@ -867,7 +958,7 @@ mod tests {
                 other: Some("NL".into())
             }
         );
-        let a = r.advice_when(false);
+        let a = r.advice_for(&Evidence::default());
         assert!(!a.ok);
         assert!(a.title.contains("Россия (RU)"));
         assert!(a.detail.contains("Нидерланды (NL)"));
@@ -899,7 +990,7 @@ mod tests {
                 country: Some("KZ".into())
             }
         );
-        let a = r.advice_when(false);
+        let a = r.advice_for(&Evidence::default());
         assert!(a.ok);
         assert!(a.detail.contains("Казахстан (KZ)"));
         assert!(a.detail.contains("роутер"));
@@ -915,8 +1006,8 @@ mod tests {
             side(Family::V6, Path::NoRoute, None),
             vec![],
         );
-        assert!(r.advice_when(false).ok);
-        let a = r.advice_when(true);
+        assert!(r.advice_for(&Evidence::default()).ok);
+        let a = r.advice_for(&refused());
         assert!(!a.ok);
         assert_eq!(a.title, "API Google отдаёт ошибку на ваш адрес");
         assert!(a.detail.contains("Казахстан (KZ)"));
@@ -928,7 +1019,7 @@ mod tests {
             side(Family::V6, direct("en0"), Some("RU")),
             vec![],
         );
-        assert_eq!(leak.advice_when(true).title, "IPv6 идёт мимо VPN");
+        assert_eq!(leak.advice_for(&refused()).title, "IPv6 идёт мимо VPN");
     }
 
     #[test]
@@ -1004,7 +1095,7 @@ f15\nn192.168.88.138:50126->142.250.1.1:5228\n";
         assert_eq!(
             r.lines(),
             vec![
-                "IPv4: через туннель utun4, выход — Нидерланды (NL)",
+                "IPv4: через туннель utun4, выход в интернет (Cloudflare) — Нидерланды (NL)",
                 "IPv6: нет маршрута",
                 "Соединения Antigravity сейчас: 2 по IPv4 через туннель utun4",
             ]
@@ -1020,6 +1111,6 @@ f15\nn192.168.88.138:50126->142.250.1.1:5228\n";
         for l in r.lines() {
             println!("{l}");
         }
-        println!("{:#?}", r.advice_when(false));
+        println!("{:#?}", r.advice_for(&Evidence::default()));
     }
 }

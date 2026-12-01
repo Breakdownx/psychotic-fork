@@ -1,12 +1,15 @@
-//! «Доступ к Google»: the region refusals in Antigravity's own log, and the
-//! route check that says which way its requests leave (`route_check`).
+//! «Доступ к Google»: what Antigravity's own log says (model answers, region
+//! refusals and the API's words), and the route check of this machine
+//! (`route_check`). The log is the first-hand signal: a router can send
+//! Antigravity's and Gemini's domains through another exit than the rest of
+//! the internet, and the route check only sees the general exit.
 
 use std::time::Duration;
 
 use eframe::egui;
 
 use crate::gui::{theme, widgets, App, RouteCheck};
-use crate::route_check::Report;
+use crate::route_check::{Evidence, Report};
 use crate::tui::status::{ago_text, plural};
 
 /// What the card draws, read off the app so the drawing can be tested alone.
@@ -16,8 +19,12 @@ pub(super) struct Access<'a> {
     pub refusal: Option<(Duration, usize)>,
     /// A model answer was logged after that refusal.
     pub answered_after: bool,
+    /// How long ago the model last answered, within the log's 12 hours.
+    pub answered: Option<Duration>,
     /// The API's own words in the newest refusal, when the log line had them.
     pub answer: Option<String>,
+    /// The country Google named in a recent refusal ("Detected location").
+    pub detected: Option<String>,
     pub running: bool,
     /// The last check and how long ago it finished.
     pub done: Option<(&'a Report, Duration)>,
@@ -28,6 +35,14 @@ pub(super) struct Access<'a> {
 /// is seconds older than its check; an older one may predate a server switch.
 const REFUSAL_BEFORE_CHECK: Duration = Duration::from_secs(2 * 60);
 
+/// How long before a check a model answer still says the route works now.
+const ANSWER_BEFORE_CHECK: Duration = Duration::from_secs(60 * 60);
+
+/// The hosts the Gemini app and site talk to, for the note under the check.
+const GEMINI_NOTE: &str = "Gemini (приложение и сайт) анлокер проверить не может: ответы своего API он в лог \
+    не пишет. Если Gemini сообщает, что недоступен в вашей стране, его домены \
+    robinfrontend-pa.googleapis.com и gemini.google.com должны идти тем же путём, что и домены Antigravity.";
+
 impl Access<'_> {
     /// An unanswered refusal from about when the last check measured the exit.
     pub fn refused_at_check(&self) -> bool {
@@ -36,6 +51,20 @@ impl Access<'_> {
                 !self.answered_after && refused <= checked + REFUSAL_BEFORE_CHECK
             }
             _ => false,
+        }
+    }
+
+    /// What the log says about the time of the last check.
+    pub fn evidence(&self) -> Evidence {
+        let checked = self.done.map_or(Duration::ZERO, |(_, ago)| ago);
+        let answered = self.answered.is_some_and(|ago| {
+            ago <= checked + ANSWER_BEFORE_CHECK && (self.refusal.is_none() || self.answered_after)
+        });
+        let refused = self.refused_at_check();
+        Evidence {
+            refused,
+            answered,
+            detected: self.detected.clone().filter(|_| refused || !answered),
         }
     }
 }
@@ -60,15 +89,21 @@ pub(super) fn access_of(app: &App) -> Access<'_> {
     Access {
         refusal,
         answered_after,
+        answered: app.gate.answered.map(|a| a.ago + aged),
         answer: app.gate.refusal_answers.first().map(|(_, r)| r.text()),
+        detected: app
+            .gate
+            .refusal_answers
+            .iter()
+            .find_map(|(_, r)| r.detected.clone()),
         running,
         done,
     }
 }
 
-/// Whether the last check should be read under a refusal (`Access::refused_at_check`).
-pub(in crate::gui) fn refused_at_check(app: &App) -> bool {
-    access_of(app).refused_at_check()
+/// The log's evidence about the last check (`Access::evidence`).
+pub(in crate::gui) fn evidence(app: &App) -> Evidence {
+    access_of(app).evidence()
 }
 
 /// Draws the card. True when «Проверить маршрут к Google» was pressed.
@@ -81,47 +116,52 @@ pub(super) fn google_card(ui: &mut egui::Ui, a: &Access) -> bool {
                 .size(13.0)
                 .color(colors.muted),
         );
-        if let Some((ago, count)) = a.refusal {
-            if a.answered_after {
-                ui.horizontal_wrapped(|ui| {
-                    widgets::dot(ui, colors.muted);
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "Последний отказ по региону — {}, после него Google ответил.",
-                            ago_text(ago)
-                        ))
-                        .size(14.0),
-                    );
-                });
+        let refused_now = a.refusal.filter(|_| !a.answered_after);
+        if let Some((ago, count)) = refused_now {
+            ui.horizontal_wrapped(|ui| {
+                widgets::dot(ui, colors.warn);
+                ui.label(
+                    egui::RichText::new(format!(
+                        "API Google отказал Antigravity по региону — {}",
+                        ago_text(ago)
+                    ))
+                    .size(14.0)
+                    .color(colors.warn),
+                );
+            });
+            let times = if count > 0 {
+                format!(
+                    ", {count} {} за 10 минут",
+                    plural(count as u64, "раз", "раза", "раз")
+                )
+            } else {
+                String::new()
+            };
+            let said = a.answer.clone().unwrap_or_else(|| {
+                "«User location is not supported» или «location is not eligible»".into()
+            });
+            widgets::hint(ui, &format!("{said}{times}"));
+            ui.add_space(4.0);
+        } else if let Some(answered) = a.answered {
+            ui.horizontal_wrapped(|ui| {
+                widgets::dot(ui, colors.ok);
+                ui.label(
+                    egui::RichText::new(format!(
+                        "Antigravity: модель отвечала {}",
+                        ago_text(answered)
+                    ))
+                    .size(14.0),
+                );
+            });
+            if let Some((ago, _)) = a.refusal {
                 widgets::hint(
                     ui,
-                    "Если отказы повторяются, VPN ненадолго отключается или переподключается, \
-                     и запросы в это время уходят напрямую.",
+                    &format!(
+                        "Последний отказ по региону — {}. Если отказы повторяются, VPN ненадолго \
+                         отключается или переподключается, и запросы в это время уходят напрямую.",
+                        ago_text(ago)
+                    ),
                 );
-            } else {
-                ui.horizontal_wrapped(|ui| {
-                    widgets::dot(ui, colors.warn);
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "API Google отказал по региону — {}",
-                            ago_text(ago)
-                        ))
-                        .size(14.0)
-                        .color(colors.warn),
-                    );
-                });
-                let times = if count > 0 {
-                    format!(
-                        ", {count} {} за 10 минут",
-                        plural(count as u64, "раз", "раза", "раз")
-                    )
-                } else {
-                    String::new()
-                };
-                let said = a.answer.clone().unwrap_or_else(|| {
-                    "«User location is not supported» или «location is not eligible»".into()
-                });
-                widgets::hint(ui, &format!("{said}{times}"));
             }
             ui.add_space(4.0);
         }
@@ -132,7 +172,7 @@ pub(super) fn google_card(ui: &mut egui::Ui, a: &Access) -> bool {
                 ui.label("Проверяем маршрут к Google…");
             });
         } else if let Some((report, ago)) = a.done {
-            let advice = report.advice_when(a.refused_at_check());
+            let advice = report.advice_for(&a.evidence());
             let color = if advice.ok { colors.ok } else { colors.warn };
             ui.horizontal_wrapped(|ui| {
                 widgets::dot(ui, color);
@@ -147,12 +187,13 @@ pub(super) fn google_card(ui: &mut egui::Ui, a: &Access) -> bool {
             for line in report.lines() {
                 widgets::hint(ui, &line);
             }
+            widgets::hint(ui, GEMINI_NOTE);
             widgets::hint(ui, &format!("Проверено {}", ago_text(ago)));
-        } else if a.refusal.is_none() {
+        } else if a.refusal.is_none() && a.answered.is_none() {
             widgets::hint(
                 ui,
-                "Покажет, через какой интерфейс и из какой страны запросы Antigravity уходят \
-                 к Google — по IPv4 и IPv6 отдельно.",
+                "Покажет, через какой интерфейс и из какой страны этот компьютер выходит к Google \
+                 по IPv4 и IPv6. Работает ли сам Antigravity, видно по его логу выше.",
             );
         }
         ui.add_space(3.0);
@@ -210,13 +251,15 @@ mod tests {
         let labels = drawn(&Access {
             refusal: Some((Duration::from_secs(5 * 60), 2)),
             answered_after: false,
+            answered: None,
             answer: None,
+            detected: None,
             running: true,
             done: None,
         });
         for want in [
             "Доступ к Google",
-            "API Google отказал по региону — 5 минут назад",
+            "API Google отказал Antigravity по региону — 5 минут назад",
             "«User location is not supported» или «location is not eligible», 2 раза за 10 минут",
             "Проверяем маршрут к Google…",
             "Проверить маршрут к Google",
@@ -231,13 +274,15 @@ mod tests {
         let labels = drawn(&Access {
             refusal: Some((Duration::from_secs(60), 1)),
             answered_after: false,
+            answered: None,
             answer: None,
+            detected: None,
             running: false,
             done: Some((&report, Duration::from_secs(5))),
         });
         assert!(labels.iter().any(|s| s == "API Google отдаёт ошибку на ваш адрес"));
         assert!(!labels.iter().any(|s| s == "Маршрут к Google в порядке"));
-        assert!(labels.iter().any(|s| s == "IPv4: напрямую через en0, выход — Казахстан (KZ)"));
+        assert!(labels.iter().any(|s| s == "IPv4: напрямую через en0, выход в интернет (Cloudflare) — Казахстан (KZ)"));
         assert!(labels.iter().any(|s| s == "Проверено только что"));
     }
 
@@ -249,7 +294,9 @@ mod tests {
         let labels = drawn(&Access {
             refusal: Some((Duration::from_secs(20 * 60), 0)),
             answered_after: false,
+            answered: None,
             answer: None,
+            detected: None,
             running: false,
             done: Some((&report, Duration::from_secs(60))),
         });
@@ -258,19 +305,49 @@ mod tests {
     }
 
     #[test]
-    fn a_refusal_followed_by_an_answer_reads_as_intermittent() {
+    fn a_refusal_followed_by_an_answer_reads_as_working() {
+        // The owner's network, 2026-12-01: Cloudflare sees KZ, Antigravity
+        // answers through the router's NL tunnel.
         let report = fine_report();
         let labels = drawn(&Access {
-            refusal: Some((Duration::from_secs(4 * 60), 0)),
+            refusal: Some((Duration::from_secs(40 * 60), 0)),
             answered_after: true,
+            answered: Some(Duration::from_secs(4 * 60)),
             answer: None,
+            detected: None,
             running: false,
             done: Some((&report, Duration::from_secs(5))),
         });
-        assert!(labels
-            .iter()
-            .any(|s| s == "Последний отказ по региону — 4 минуты назад, после него Google ответил."));
-        assert!(labels.iter().any(|s| s == "Маршрут к Google в порядке"));
+        for want in [
+            "Antigravity: модель отвечала 4 минуты назад",
+            "Antigravity работает",
+            "IPv4: напрямую через en0, выход в интернет (Cloudflare) — Казахстан (KZ)",
+            GEMINI_NOTE,
+        ] {
+            assert!(labels.iter().any(|s| s == want), "{want} not in {labels:?}");
+        }
+        assert!(labels.iter().any(|s| s.starts_with("Последний отказ по региону — 40 минут назад.")));
+        assert!(!labels.iter().any(|s| s == "API Google отдаёт ошибку на ваш адрес"));
+    }
+
+    #[test]
+    fn google_s_own_region_is_named_under_a_refusal() {
+        let report = fine_report();
+        let a = Access {
+            refusal: Some((Duration::from_secs(30), 4)),
+            answered_after: false,
+            answered: Some(Duration::from_secs(3 * 3600)),
+            answer: None,
+            detected: Some("RU".into()),
+            running: false,
+            done: Some((&report, Duration::from_secs(10))),
+        };
+        let ev = a.evidence();
+        assert!(ev.refused && !ev.answered);
+        assert_eq!(ev.detected.as_deref(), Some("RU"));
+        let labels = drawn(&a);
+        assert!(labels.iter().any(|s| s == "API Google отдаёт ошибку на ваш адрес"));
+        assert!(labels.iter().any(|s| s.contains("Google сам определил регион: Россия (RU)")));
     }
 
     #[test]
@@ -278,6 +355,8 @@ mod tests {
         let labels = drawn(&Access {
             refusal: Some((Duration::from_secs(30), 3)),
             answered_after: false,
+            answered: None,
+            detected: None,
             answer: Some(
                 "Запрос модели: 400 FAILED_PRECONDITION — «User location is not supported for the API use»"
                     .into(),
