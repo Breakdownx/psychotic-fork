@@ -12,6 +12,7 @@ mod widgets;
 
 use eframe::egui;
 use std::sync::mpsc::{channel, Receiver};
+use std::time::{Duration, Instant};
 
 use crate::journal::Journal;
 use crate::ops::{self, Cmd, Event, Status, Worker};
@@ -30,6 +31,21 @@ enum UpdateStep {
     Opened(String),
     Failed(String),
 }
+
+/// «Проверить маршрут к Google», as the overview card shows it.
+pub(crate) enum RouteCheck {
+    Idle,
+    Running(Receiver<crate::route_check::Report>),
+    Done {
+        report: crate::route_check::Report,
+        at: Instant,
+    },
+}
+
+/// A refusal this recent starts the route check by itself, unless one ran
+/// within `AUTO_CHECK_GAP`: the question a fresh 400 raises is "which way did
+/// that request leave", and the answer goes stale as the VPN reconnects.
+const AUTO_CHECK_GAP: Duration = Duration::from_secs(2 * 60);
 
 #[derive(Debug, PartialEq, Eq)]
 enum Screen {
@@ -56,6 +72,14 @@ pub struct App {
     /// What the background auto-patch recorded while the window was closed
     /// (`notices`), shown on «Обзор» until the user dismisses it.
     notices: Vec<crate::notices::Notice>,
+    /// The client's own log, as the gate watcher last read it, and when: the
+    /// window ages the copy rather than being sent a fresh one every tick.
+    gate: crate::gate::View,
+    gate_at: Instant,
+    gate_rx: Receiver<crate::gate::Signal>,
+    route: RouteCheck,
+    /// Set by a fresh refusal while draining, acted on with the context in hand.
+    wants_route_check: bool,
 
     log: Journal,
     /// Ctrl+A over the journal. Our own, because egui's label selection is per
@@ -98,6 +122,12 @@ impl App {
         let settings = Settings::load();
         theme::set_preference(&cc.egui_ctx, settings.theme);
         worker.send(Cmd::UiReady);
+        // Refusals and answers in Antigravity's log, for the «Доступ к Google»
+        // card. The watcher's VPN re-measure requests are for the Windows DNS
+        // layer and are not acted on here.
+        let (gate_tx, gate_rx) = channel();
+        let gate_ctx = cc.egui_ctx.clone();
+        crate::gate::spawn_watch(gate_tx, Box::new(move || gate_ctx.request_repaint()));
         // Taken once per window: the journal keeps them, the card can be closed.
         let notices = crate::notices::take();
         let mut log = Journal::default();
@@ -116,6 +146,11 @@ impl App {
             status: None,
             check: None,
             notices,
+            gate: crate::gate::View::default(),
+            gate_at: Instant::now(),
+            gate_rx,
+            route: RouteCheck::Idle,
+            wants_route_check: false,
             log,
             log_all_selected: false,
             busy: None,
@@ -223,6 +258,43 @@ impl App {
         }
     }
 
+    /// Starts «Проверить маршрут к Google» on its own thread: DNS, route
+    /// lookups and two HTTPS probes take seconds.
+    pub(crate) fn start_route_check(&mut self, ctx: &egui::Context) {
+        if matches!(self.route, RouteCheck::Running(_)) {
+            return;
+        }
+        let (tx, rx) = channel();
+        let ctx = ctx.clone();
+        let spawned = std::thread::Builder::new()
+            .name("route-check".into())
+            .spawn(move || {
+                let _ = tx.send(crate::route_check::run());
+                ctx.request_repaint();
+            });
+        if spawned.is_ok() {
+            self.route = RouteCheck::Running(rx);
+        }
+    }
+
+    /// The route check finished: kept for the card and written to the journal,
+    /// which is what a user copies into a support thread.
+    fn route_checked(&mut self, report: crate::route_check::Report) {
+        let advice = report.advice();
+        let level = if advice.ok { ops::Level::Ok } else { ops::Level::Warn };
+        self.log.push(level, format!("Маршрут к Google: {}", advice.title));
+        for line in report.lines() {
+            self.log.push(ops::Level::Info, line);
+        }
+        if !advice.ok {
+            self.log.push(ops::Level::Info, advice.detail.clone());
+        }
+        self.route = RouteCheck::Done {
+            report,
+            at: Instant::now(),
+        };
+    }
+
     /// The user went to System Settings from the App Management note; now the
     /// window has focus again, so ask whether macOS lets the patch in now.
     fn recheck_when_back(&mut self, ctx: &egui::Context) {
@@ -264,6 +336,38 @@ impl App {
                 };
             }
         }
+        while let Ok(signal) = self.gate_rx.try_recv() {
+            if let crate::gate::Signal::Gate(view) = signal {
+                let fresh = view.seen.is_some()
+                    && match &self.route {
+                        RouteCheck::Idle => true,
+                        RouteCheck::Running(_) => false,
+                        RouteCheck::Done { at, .. } => at.elapsed() >= AUTO_CHECK_GAP,
+                    };
+                // Once per new refusal, not per tick: the count only grows
+                // with one, and shrinks as old ones age out of the window.
+                let newer = match (view.seen, self.gate.seen) {
+                    (Some(v), Some(s)) => v.count > s.count,
+                    (v, _) => v.is_some(),
+                };
+                if newer {
+                    self.log.push(
+                        ops::Level::Warn,
+                        "Google отказал Antigravity по региону: «User location is not supported»".into(),
+                    );
+                }
+                self.gate = view;
+                self.gate_at = Instant::now();
+                if fresh {
+                    self.wants_route_check = true;
+                }
+            }
+        }
+        if let RouteCheck::Running(rx) = &self.route {
+            if let Ok(report) = rx.try_recv() {
+                self.route_checked(report);
+            }
+        }
         while let Ok(ev) = self.events.try_recv() {
             match ev {
                 Event::Log(level, line) => self.log.push(level, line),
@@ -295,6 +399,9 @@ impl eframe::App for App {
             renderer::confirm();
         }
         self.drain_events();
+        if std::mem::take(&mut self.wants_route_check) {
+            self.start_route_check(ui.ctx());
+        }
         self.recheck_when_back(ui.ctx());
 
         match self.screen {

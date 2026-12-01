@@ -44,6 +44,7 @@ mod patch_ide;
 mod patch_install;
 mod portcheck;
 mod resolvers;
+mod route_check;
 mod settings;
 mod stale_env;
 mod status;

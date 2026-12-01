@@ -276,8 +276,34 @@ impl Response {
 }
 
 fn get(host: &str, path: &str, accept: &str, limit: usize) -> Result<Response, String> {
-    let mut sock = connect_tcp(host, 443)?;
+    exchange(connect_tcp(host, 443)?, host, path, accept, limit)
+}
 
+/// One HTTPS GET to `host` over exactly `addr`, never another address of the
+/// name: the route check asks "where does *this family* leave", and a fallback
+/// to the other family would answer a different question. Returns the status
+/// and the body as text.
+pub(crate) fn get_text_at(
+    addr: std::net::SocketAddr,
+    host: &str,
+    path: &str,
+    timeout: Duration,
+    limit: usize,
+) -> Result<(u16, String), String> {
+    let sock = TcpStream::connect_timeout(&addr, timeout).map_err(|e| e.to_string())?;
+    sock.set_read_timeout(Some(timeout)).ok();
+    sock.set_write_timeout(Some(timeout)).ok();
+    let resp = exchange(sock, host, path, "text/plain", limit)?;
+    Ok((resp.status, String::from_utf8_lossy(&resp.body).into_owned()))
+}
+
+fn exchange(
+    mut sock: TcpStream,
+    host: &str,
+    path: &str,
+    accept: &str,
+    limit: usize,
+) -> Result<Response, String> {
     let server_name = ServerName::try_from(host.to_string())
         .map_err(|e| format!("invalid TLS server name {}: {}", host, e))?;
     let mut conn = ClientConnection::new(tls_config(), server_name)

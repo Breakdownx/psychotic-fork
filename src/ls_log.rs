@@ -117,13 +117,34 @@ fn count_needle(buf: &[u8], needle: &[u8]) -> usize {
 /// walks `%APPDATA%` and then the IDE's `logs` folder, which has one sub-folder
 /// per launch, and a window ticking every three seconds must not do that.
 pub fn candidate_logs() -> Vec<PathBuf> {
-    let Some(root) = profile_root() else {
-        return Vec::new();
-    };
-    let Ok(entries) = fs::read_dir(&root) else {
-        return Vec::new();
-    };
     let mut out = Vec::new();
+    if let Some(root) = profile_root() {
+        product_logs(&root, |product| product.join("logs"), &mut out);
+    }
+    // macOS Desktop writes its logs where macOS apps do, not into its profile:
+    // `~/Library/Logs/Antigravity/language_server.log` (measured 2026-12-01 on
+    // Desktop 2.35; nothing under `Application Support/Antigravity/logs`).
+    // Until this was read, a Mac window never saw a single refusal.
+    #[cfg(target_os = "macos")]
+    product_logs(
+        &crate::macos::home().join("Library").join("Logs"),
+        |product| product.to_path_buf(),
+        &mut out,
+    );
+    for app_dir in CLI_APP_DIRS {
+        if let Some(cli) = newest_cli_log(app_dir) {
+            out.push(cli);
+        }
+    }
+    out
+}
+
+/// The logs of every `Antigravity*` folder under `root`, `logs_of` naming the
+/// folder that holds `language_server.log` and the IDE's per-launch sessions.
+fn product_logs(root: &Path, logs_of: impl Fn(&Path) -> PathBuf, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(root) else {
+        return;
+    };
     let mut products = 0usize;
     for entry in entries.flatten() {
         let name = entry.file_name();
@@ -135,24 +156,18 @@ pub fn candidate_logs() -> Vec<PathBuf> {
         if products > MAX_PRODUCTS {
             break;
         }
-        let logs = entry.path().join("logs");
+        let logs = logs_of(&entry.path());
         let desktop = logs.join("language_server.log");
-        if desktop.is_file() {
+        if desktop.is_file() && !out.contains(&desktop) {
             out.push(desktop);
         }
         if let Some(session) = newest_session(&logs) {
             let ide = session.join("ls-main.log");
-            if ide.is_file() {
+            if ide.is_file() && !out.contains(&ide) {
                 out.push(ide);
             }
         }
     }
-    for app_dir in CLI_APP_DIRS {
-        if let Some(cli) = newest_cli_log(app_dir) {
-            out.push(cli);
-        }
-    }
-    out
 }
 
 /// `~/.gemini/<dir>/log` folders the `agy` backend writes `cli-<stamp>.log` to.
@@ -1281,5 +1296,18 @@ API Error: {Reason:UNSUPPORTED_LOCATION}
             overload_model(b"UNAVAILABLE (code 503): The service is currently unavailable."),
             ""
         );
+    }
+
+    /// Live: which logs this machine has and what they say over twelve hours.
+    /// `cargo test client_logs_live -- --ignored --nocapture`
+    #[test]
+    #[ignore = "reads this machine's Antigravity logs"]
+    fn client_logs_live() {
+        let logs = candidate_logs();
+        for l in &logs {
+            println!("{}", crate::utils::mask_path(&l.display().to_string()));
+        }
+        let h = history(&logs, Duration::from_secs(600), Duration::from_secs(12 * 3600));
+        println!("refused: {:?}\nanswered: {:?}", h.refused, h.answered);
     }
 }

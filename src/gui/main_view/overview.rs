@@ -66,6 +66,14 @@ pub(super) fn overview(app: &mut App, ui: &mut egui::Ui) {
         }
         ui.add_space(8.0);
     }
+    let pressed = {
+        let access = super::google_access::access_of(app);
+        super::google_access::google_card(ui, &access)
+    };
+    if pressed {
+        app.start_route_check(ui.ctx());
+    }
+    ui.add_space(8.0);
     let Some(status) = &app.status else {
         scanning(ui);
         return;

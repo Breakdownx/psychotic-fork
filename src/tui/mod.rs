@@ -17,7 +17,7 @@ mod clipboard;
 #[cfg(windows)]
 mod console;
 mod report;
-mod status;
+pub(crate) mod status;
 mod view;
 
 use std::sync::mpsc::{channel, Receiver};

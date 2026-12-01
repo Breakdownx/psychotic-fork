@@ -104,6 +104,13 @@ fn local_addr_toward(dest: Ipv4Addr) -> Option<Ipv4Addr> {
     }
 }
 
+/// The interface that owns a local address.
+pub fn owner_of_ip(addr: IpAddr, ifaces: &[Iface]) -> Option<&Iface> {
+    ifaces
+        .iter()
+        .find(|i| i.index != 0 && i.addresses.contains(&addr))
+}
+
 fn owner_of(addr: Ipv4Addr, ifaces: &[Iface]) -> Option<&Iface> {
     ifaces
         .iter()

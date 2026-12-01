@@ -3,6 +3,7 @@
 use eframe::egui;
 use std::time::Instant;
 
+mod google_access;
 mod install_status;
 mod installations;
 mod journal;
