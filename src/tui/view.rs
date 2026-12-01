@@ -196,14 +196,14 @@ impl App {
 
     fn title_line(&self) -> Line<'static> {
         let mut spans = vec![Span::styled(
-            format!(" {} ", update::fork_title()),
+            format!(" {} ", update::app_title()),
             Style::new().fg(palette::CYAN).add_modifier(Modifier::BOLD),
         )];
         if let Some(rel) = &self.update {
             spans.push(Span::styled(
                 format!(
                     " ⬆ новая версия {} {}: {} ",
-                    update::FORK_NAME,
+                    update::APP_NAME,
                     rel.display_version(),
                     update::releases_latest_url()
                 ),

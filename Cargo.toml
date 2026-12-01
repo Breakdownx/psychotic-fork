@@ -2,7 +2,7 @@
 name = "ag_unlocker"
 version = "1.0.0"
 edition = "2021"
-description = "Antigravity Configuration Tool"
+description = "Antigravity Unlocker"
 authors = ["Brent t.me/nova_txt"]
 
 [dependencies]

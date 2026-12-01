@@ -62,7 +62,7 @@ jobs:
           "cargo=$cargo" >> $env:GITHUB_OUTPUT
           "full=$cargo" >> $env:GITHUB_OUTPUT
           "exe=AG_Unlocker_$cargo.exe" >> $env:GITHUB_OUTPUT
-          Write-Output "[INFO] Версия Psychotic Fork: $cargo"
+          Write-Output "[INFO] Версия Antigravity Unlocker: $cargo"
 
       # No RUSTFLAGS on this step, on purpose: it would replace
       # target.x86_64-pc-windows-msvc.rustflags from .cargo/config.toml and the
@@ -187,8 +187,8 @@ jobs:
           if ($run.Code -ne 2) {
             Write-Output "::warning::--status вернул $($run.Code) - на раннере нашлась установка Antigravity, ожидался код 2."
           }
-          if ($run.Out -notmatch ('Psychotic Fork\s+' + [regex]::Escape('${{ steps.ver.outputs.full }}'))) {
-            Write-Output "::error::Отчёт --status не начинается с версии Psychotic Fork ${{ steps.ver.outputs.full }}."
+          if ($run.Out -notmatch ('Antigravity Unlocker\s+' + [regex]::Escape('${{ steps.ver.outputs.full }}'))) {
+            Write-Output "::error::Отчёт --status не начинается с версии Antigravity Unlocker ${{ steps.ver.outputs.full }}."
             exit 1
           }
           Write-Output "[INFO] exe запускается и отвечает на --version и --status."
@@ -231,7 +231,7 @@ jobs:
           gh release view $env:TAG --repo $env:GITHUB_REPOSITORY *> $null
           if ($LASTEXITCODE -ne 0) {
             gh release create $env:TAG --repo $env:GITHUB_REPOSITORY --verify-tag `
-              --title "Psychotic Fork $env:VERSION" --notes-file .github/release-notes.md
+              --title "Antigravity Unlocker $env:VERSION" --notes-file .github/release-notes.md
             if ($LASTEXITCODE -ne 0) {
               Write-Output "[INFO] Релиз $env:TAG не создан - вероятно, его только что создал workflow macOS. Добавляю файл."
             }

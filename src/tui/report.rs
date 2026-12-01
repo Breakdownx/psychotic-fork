@@ -30,8 +30,8 @@ pub fn build(status: Option<&Status>, view: &View) -> String {
     let now = crate::utils::local_clock().map_or_else(String::new, |c| c.hms());
     let _ = writeln!(
         out,
-        "{} (Antigravity Unlocker) — отчёт {}",
-        crate::update::fork_title(),
+        "{} — отчёт {}",
+        crate::update::app_title(),
         now
     );
 

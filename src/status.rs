@@ -31,7 +31,7 @@ pub fn requested() -> bool {
 pub fn run() -> i32 {
     let settings = crate::settings::Settings::load();
     // The fork's version, named as such: the clients' own are on their lines.
-    say!("{} (Antigravity Unlocker)", crate::update::fork_title());
+    say!("{}", crate::update::app_title());
     say!();
 
     let mut installs: Vec<PathBuf> = settings.manual_paths.clone();

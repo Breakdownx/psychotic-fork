@@ -70,8 +70,10 @@ fn main() {
     if env::var("CARGO_CFG_TARGET_OS").unwrap() == "windows" {
         let mut res = winres::WindowsResource::new();
         res.set_icon("icon.ico");
-        res.set("FileDescription", "Antigravity Configuration Tool");
-        res.set("ProductName", "Antigravity Configurator");
+        // The name the window and the release use, shown in the exe's
+        // Properties and in Task Manager.
+        res.set("FileDescription", "Antigravity Unlocker");
+        res.set("ProductName", "Antigravity Unlocker");
         res.set("LegalCopyright", "Brent t.me/nova_txt");
         // Copyright management information in the version resource: survives
         // UPX (the resource directory stays readable on the packed file) and is

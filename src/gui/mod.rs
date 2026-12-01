@@ -107,7 +107,7 @@ impl App {
         // of Desktop, IDE or CLI, whose versions the overview shows.
         let label = format!(
             "⬆  Доступна новая версия {} — {}",
-            update::FORK_NAME,
+            update::APP_NAME,
             rel.display_version()
         );
         let colors = theme::palette(ui);
@@ -119,7 +119,7 @@ impl App {
             .add(btn)
             .on_hover_text(format!(
                 "Обновление самого анлокера (у вас {}). Версии Desktop, IDE и CLI оно не меняет.",
-                update::fork_title()
+                update::app_title()
             ))
             .clicked()
         {
@@ -263,7 +263,7 @@ fn without_source_location(msg: &str) -> &str {
 }
 
 fn title() -> String {
-    format!("{} · Antigravity Unlocker", update::fork_title())
+    update::app_title()
 }
 
 #[cfg(test)]

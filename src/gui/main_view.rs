@@ -51,7 +51,7 @@ pub fn view(app: &mut App, ui: &mut egui::Ui) {
                     egui::Image::new((icon.id(), egui::vec2(28.0, 28.0)))
                         .alt_text("Antigravity Unlocker"),
                 );
-                ui.label(egui::RichText::new("Antigravity").size(18.0).strong());
+                ui.label(egui::RichText::new(crate::update::APP_NAME).size(18.0).strong());
                 ui.add_space(12.0);
                 ui.separator();
                 ui.add_space(4.0);

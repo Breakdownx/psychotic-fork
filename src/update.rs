@@ -41,22 +41,25 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_BODY: usize = 256 * 1024;
 
-/// What this application calls itself next to its version, so the fork's own
-/// number is never read as the version of an Antigravity client.
-pub const FORK_NAME: &str = "Psychotic Fork";
+/// The one name the user sees for this application - the window, the exe's
+/// properties, the .app, the DMG, the release titles. Always next to its
+/// version, so that number is never read as the version of an Antigravity
+/// client. Internal identifiers (`AGUnlocker`, `com.agunlocker.*`) are not
+/// names and stay as they are.
+pub const APP_NAME: &str = "Antigravity Unlocker";
 
 /// The fork's own version: the package version in Cargo.toml, nothing else.
 ///
-/// Since 1.0.0 it is independent of Antigravity's numbering - Psychotic Fork
-/// 1.0.0 finds Antigravity IDE 2.35.2 just as well, and the next fix of the
+/// Since 1.0.0 it is independent of Antigravity's numbering - Antigravity
+/// Unlocker 1.0.0 finds Antigravity IDE 2.35.2 just as well, and the next fix of the
 /// fork is 1.0.1. The release tag is `v<this>` (checked by both workflows).
 pub fn current_version() -> &'static str {
     env!("CARGO_PKG_VERSION")
 }
 
-/// «Psychotic Fork 1.0.0» - the window title, the reports, the update line.
-pub fn fork_title() -> String {
-    format!("{FORK_NAME} {}", current_version())
+/// «Antigravity Unlocker 1.0.0» - the window title, the reports, --status.
+pub fn app_title() -> String {
+    format!("{APP_NAME} {}", current_version())
 }
 
 /// Releases published before this moment belong to the old numbering, which
@@ -467,7 +470,7 @@ mod tests {
     #[test]
     fn the_fork_version_is_the_package_version() {
         assert_eq!(current_version(), env!("CARGO_PKG_VERSION"));
-        assert_eq!(fork_title(), format!("Psychotic Fork {}", env!("CARGO_PKG_VERSION")));
+        assert_eq!(app_title(), format!("Antigravity Unlocker {}", env!("CARGO_PKG_VERSION")));
     }
 
     #[test]

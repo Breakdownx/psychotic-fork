@@ -116,7 +116,7 @@ jobs:
         run: |
           if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag \
-              --title "Psychotic Fork $VERSION" --notes-file .github/release-notes.md \
+              --title "Antigravity Unlocker $VERSION" --notes-file .github/release-notes.md \
               || echo "[INFO] Релиз $TAG не создан - вероятно, его только что создал workflow Windows. Добавляю файлы."
           fi
           gh release upload "$TAG" "${{ steps.pack.outputs.dmg }}" "${{ steps.pack.outputs.app_zip }}" "${{ steps.pack.outputs.tgz }}" \
