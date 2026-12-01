@@ -9,7 +9,9 @@
 //! flag, and the pkexec helper carries one too, so none of them is touched.
 
 /// Whether a process image name is a copy of the unlocker window: the exe this
-/// one runs as, or any other release of it (`AG_<version>.exe` on Windows).
+/// one runs as, or any other release of it on Windows - `AG_Unlocker_<version>.exe`
+/// since 1.0.0, `AG_<version>.exe` before it. Both are matched, so the first
+/// 1.x window also closes a 2.35.x one left open.
 fn is_window_name(name: &str, own: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     if lower == own.to_ascii_lowercase() {
@@ -18,6 +20,7 @@ fn is_window_name(name: &str, own: &str) -> bool {
     lower
         .strip_prefix("ag_")
         .and_then(|rest| rest.strip_suffix(".exe"))
+        .map(|rest| rest.strip_prefix("unlocker_").unwrap_or(rest))
         .is_some_and(|ver| ver.chars().next().is_some_and(|c| c.is_ascii_digit()))
 }
 
@@ -207,6 +210,12 @@ mod tests {
         assert!(!is_window_name("ag_dns.exe", "AG_2.23.1.exe"));
         assert!(!is_window_name("ag_proxy", "ag_unlocker"));
         assert!(!is_window_name("Antigravity.exe", "AG_2.23.1.exe"));
+        // The names since 1.0.0, and across the rename in both directions.
+        assert!(is_window_name("AG_Unlocker_1.0.0.exe", "AG_Unlocker_1.0.1.exe"));
+        assert!(is_window_name("AG_2.35.2.exe", "AG_Unlocker_1.0.0.exe"));
+        assert!(is_window_name("AG_Unlocker_1.0.0.exe", "AG_2.35.2.exe"));
+        // A build straight out of cargo is not a release; only its own name.
+        assert!(!is_window_name("ag_unlocker.exe", "AG_Unlocker_1.0.0.exe"));
     }
 
     #[test]

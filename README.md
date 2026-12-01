@@ -10,7 +10,7 @@
 
 ## Установка на Mac
 
-1. Скачайте [Psychotic_AG_Fork.dmg](https://github.com/Breakdownx/psychotic-fork/releases/latest/download/Psychotic_AG_Fork.dmg).
+1. Откройте [последний релиз](https://github.com/Breakdownx/psychotic-fork/releases/latest) и скачайте `AG_Unlocker_<версия>.dmg`, например `AG_Unlocker_1.0.1.dmg`.
 2. Откройте образ, перетащите **Antigravity Unlocker** на ярлык **Applications** и запустите приложение из «Программ».
 3. На вкладке **«Обзор»** нажмите **«Проверить»**. У Desktop, IDE и CLI отдельные строки с версией и результатом. После обновления запустите нужный клиент и проверьте привычное действие.
 
@@ -22,7 +22,7 @@
 
 Обновления самого Psychotic Fork в эту сводку не попадают. О них сообщает отдельная строка «Доступна новая версия Psychotic Fork».
 
-Образ рассчитан на Apple Silicon и Intel, начиная с macOS 13. В том же релизе есть ZIP с приложением и архив для запуска из Терминала. [Все файлы релиза](https://github.com/Breakdownx/psychotic-fork/releases/latest)
+Образ рассчитан на Apple Silicon и Intel, начиная с macOS 13. В том же релизе есть `AG_Unlocker_<версия>_macOS.zip` с приложением и `AG_Unlocker_<версия>_macOS.tar.gz` для запуска из Терминала. [Все файлы релиза](https://github.com/Breakdownx/psychotic-fork/releases/latest)
 
 ## Диагностика
 
@@ -51,10 +51,10 @@
 
 Каждый релиз форка содержит пакеты для Mac и EXE для Windows.
 
-1. Откройте [последний релиз](https://github.com/Breakdownx/psychotic-fork/releases/latest) и скачайте `AG_<версия>.exe`, например `AG_1.0.0.exe`.
+1. Откройте [последний релиз](https://github.com/Breakdownx/psychotic-fork/releases/latest) и скачайте `AG_Unlocker_<версия>.exe`, например `AG_Unlocker_1.0.1.exe`.
 2. Запустите файл. Отдельная установка не требуется.
 3. На вкладке **«Обзор»** нажмите **«Проверить»** и убедитесь, что у нужного клиента есть строка с результатом.
 
 EXE собран для x86-64 и Windows 10 или новее, Visual C++ Redistributable ему не нужен. На Windows для ARM он работает в режиме эмуляции. Файл не подписан, поэтому SmartScreen может показать окно «Windows защитила ваш компьютер». Чтобы запустить файл, нажмите **«Подробнее» → «Выполнить в любом случае»**. Отчёт в PowerShell, журнал и возврат к штатной установке описаны в [руководстве для Windows](docs/windows.md).
 
-Сборку exe для любой ветки или pull request можно скачать без релиза. Откройте [запуски workflow Windows](https://github.com/Breakdownx/psychotic-fork/actions/workflows/windows.yml), выберите успешный запуск и в разделе **Artifacts** скачайте архив `AG_<версия>_windows`. Для скачивания нужен вход в GitHub. Артефакты хранятся по умолчанию 90 дней.
+Сборку exe для любой ветки или pull request можно скачать без релиза. Откройте [запуски workflow Windows](https://github.com/Breakdownx/psychotic-fork/actions/workflows/windows.yml), выберите успешный запуск и в разделе **Artifacts** скачайте архив `AG_Unlocker_<версия>_windows`. Для скачивания нужен вход в GitHub. Артефакты хранятся по умолчанию 90 дней.

@@ -47,13 +47,18 @@ fi
 ASSET_VER=$VER
 BUNDLE_VER=$VER
 if [ ${#TARGETS[@]} -gt 1 ]; then ARCH_TAG=universal; else ARCH_TAG=arm64; fi
-NAME="AG_${ASSET_VER}_macos"
+# One naming scheme for every release file, Windows' AG_Unlocker_<ver>.exe
+# included: AG_Unlocker_<ver>.dmg, AG_Unlocker_<ver>_macOS.zip and
+# AG_Unlocker_<ver>_macOS.tar.gz. The universal build is the release one and
+# carries no architecture; a --arm64-only build says so in every name, so the
+# two can never be mistaken for each other.
+if [ "$ARCH_TAG" = universal ]; then ARCH_SUFFIX=""; else ARCH_SUFFIX="_arm64"; fi
+BASE="AG_Unlocker_${ASSET_VER}"
+NAME="${BASE}_macOS${ARCH_SUFFIX}"
 APP_NAME="Antigravity Unlocker.app"
 VOLUME="Antigravity Unlocker"
-APP_ZIP="AG_${ASSET_VER}_macOS_${ARCH_TAG}_app-local.zip"
-# No version in the name: every release carries the same file, so
-# .../releases/latest/download/Psychotic_AG_Fork.dmg always fetches the newest.
-DMG="Psychotic_AG_Fork.dmg"
+APP_ZIP="${NAME}.zip"
+DMG="${BASE}${ARCH_SUFFIX}.dmg"
 BIN_ID="local.antigravity.unlocker"
 TARGET_DIR=${CARGO_TARGET_DIR:-$ROOT/target}
 

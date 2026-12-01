@@ -450,7 +450,9 @@ def prune_old_releases(release_dir, version):
     The release notes and scripts beside the .exe files and bundles stay.
     Every published version is on GitHub Releases; the others were test builds.
     Returns (entries removed, bytes freed)."""
-    output = re.compile(r"^AG_(.+?)(\.exe|_(?:linux|macos)\.tar\.gz|_linux|_macos)$")
+    # AG_Unlocker_<ver>... since 1.0.0, AG_<ver>... before it: both are pruned.
+    output = re.compile(
+        r"^AG_(?:Unlocker_)?(.+?)(\.exe|_(?:linux|macos|macOS)\.tar\.gz|_linux|_macos|_macOS)$")
     previous_exe = re.compile(r"^\.AG_.+\.exe\.ag-build-[a-z0-9_]+\.previous$")
     removed = freed = 0
     for entry in _entries(release_dir):
@@ -462,7 +464,7 @@ def prune_old_releases(release_dir, version):
         m = output.match(entry.name)
         if not m or m.group(1) == version:
             continue
-        if entry.is_dir(follow_symlinks=False) != (m.group(2) in ("_linux", "_macos")):
+        if entry.is_dir(follow_symlinks=False) != (m.group(2) in ("_linux", "_macos", "_macOS")):
             continue
         freed += _remove(entry.path)
         if not os.path.exists(entry.path):
@@ -541,7 +543,7 @@ def compress_exe_inplace(exe_path):
         pass
     try:
         # --best --lzma = maximum compression. UPX rewrites the file in place, so
-        # the output stays AG_<ver>.exe.
+        # the output stays AG_Unlocker_<ver>.exe.
         subprocess.check_call(
             [upx, "--best", "--lzma", exe_path],
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -728,7 +730,7 @@ def linux_glibc_baseline(distro, elf_wsl_path):
 
 
 def build_linux_bundle(version):
-    """Builds the Linux ELF in WSL and assembles release/AG_<ver>_linux/ (+ .tar.gz)
+    """Builds the Linux ELF in WSL and assembles release/AG_Unlocker_<ver>_linux/ (+ .tar.gz)
     with the double-click launcher assets. Best-effort; returns the bundle dir or
     None. Never raises - the Windows build must not depend on it."""
     import tarfile
@@ -817,7 +819,7 @@ def build_linux_bundle(version):
         else:
             print(f"[INFO] Linux-бандл требует glibc {baseline} и старше.")
 
-        bundle = os.path.abspath(os.path.join("release", f"AG_{version}_linux"))
+        bundle = os.path.abspath(os.path.join("release", f"AG_Unlocker_{version}_linux"))
         if os.path.exists(bundle):
             shutil.rmtree(bundle, ignore_errors=True)
         os.makedirs(bundle, exist_ok=True)
@@ -864,7 +866,7 @@ def build_linux_bundle(version):
             return tarinfo
 
         with tarfile.open(tar_path, "w:gz") as tar:
-            tar.add(bundle, arcname=f"AG_{version}_linux", filter=_exec_bits)
+            tar.add(bundle, arcname=f"AG_Unlocker_{version}_linux", filter=_exec_bits)
 
         wsl_home = _wsl_run(distro, 'printf %s "$HOME"')
         wsl_home = ((wsl_home.stdout or "").strip().splitlines() or [""])[-1].strip() if wsl_home else ""
@@ -953,7 +955,7 @@ def macho_is_signed(path):
 
 
 def build_macos_bundle(version):
-    """Cross-builds the arm64 Mach-O in WSL and assembles release/AG_<ver>_macos/
+    """Cross-builds the arm64 Mach-O in WSL and assembles release/AG_Unlocker_<ver>_macOS_arm64/
     (+ .tar.gz), the layout the CI workflow ships. Best-effort; returns the bundle
     dir or None. Never raises - the Windows build must not depend on it."""
     import tarfile
@@ -1021,7 +1023,7 @@ def build_macos_bundle(version):
             return None
 
         binary = "%s/%s/release/ag_unlocker" % (target_dir, MACOS_TARGET)
-        name = f"AG_{version}_macos"
+        name = f"AG_Unlocker_{version}_macOS_arm64"
         bundle = os.path.abspath(os.path.join("release", name))
         if os.path.exists(bundle):
             shutil.rmtree(bundle, ignore_errors=True)
@@ -1121,11 +1123,11 @@ def main():
             raise RuntimeError("cargo не сообщил, где собранный exe")
 
         os.makedirs("release", exist_ok=True)
-        out_path = os.path.abspath(os.path.join("release", f"AG_{version}.exe"))
+        out_path = os.path.abspath(os.path.join("release", f"AG_Unlocker_{version}.exe"))
         publish_windows_exe(built_exe, out_path)
         check_shipped_binary(out_path, [home + "\\", "\\.cargo\\registry"], windows=True)
 
-        # Shrink the exe in place; it stays a runnable AG_<ver>.exe.
+        # Shrink the exe in place; it stays a runnable AG_Unlocker_<ver>.exe.
         if UPX_ENABLED:
             print("[INFO] Сжатие исполняемого файла...")
             compress_exe_inplace(out_path)

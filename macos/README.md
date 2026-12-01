@@ -4,11 +4,11 @@
 
 ## Установка
 
-1. Скачайте `Psychotic_AG_Fork.dmg` со [страницы релиза](https://github.com/Breakdownx/psychotic-fork/releases/latest) и откройте образ в Finder.
+1. Скачайте `AG_Unlocker_<версия>.dmg` со [страницы релиза](https://github.com/Breakdownx/psychotic-fork/releases/latest) и откройте образ в Finder.
 2. Перетащите **Antigravity Unlocker** на ярлык **Applications**. Затем откройте приложение из папки «Программы».
 3. На вкладке **«Обзор»** нажмите **«Проверить»**, чтобы увидеть результат для каждого установленного клиента.
 
-Также можно распаковать `AG_<версия>_macOS_universal_app-local.zip` и перенести **Antigravity Unlocker.app** в «Программы». Для запуска из папки есть отдельный архив `AG_<версия>_macos.tar.gz`. Распакуйте его целиком, оставьте `Запустить.command` рядом с `ag_unlocker` и дважды нажмите на скрипт.
+Также можно распаковать `AG_Unlocker_<версия>_macOS.zip` и перенести **Antigravity Unlocker.app** в «Программы». Для запуска из папки есть отдельный архив `AG_Unlocker_<версия>_macOS.tar.gz`. Распакуйте его целиком, оставьте `Запустить.command` рядом с `ag_unlocker` и дважды нажмите на скрипт.
 
 ## Первый запуск
 

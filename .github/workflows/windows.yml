@@ -61,7 +61,7 @@ jobs:
           }
           "cargo=$cargo" >> $env:GITHUB_OUTPUT
           "full=$cargo" >> $env:GITHUB_OUTPUT
-          "exe=AG_$cargo.exe" >> $env:GITHUB_OUTPUT
+          "exe=AG_Unlocker_$cargo.exe" >> $env:GITHUB_OUTPUT
           Write-Output "[INFO] Версия Psychotic Fork: $cargo"
 
       # No RUSTFLAGS on this step, on purpose: it would replace
@@ -195,7 +195,7 @@ jobs:
 
       - uses: actions/upload-artifact@v7
         with:
-          name: AG_${{ steps.ver.outputs.full }}_windows
+          name: AG_Unlocker_${{ steps.ver.outputs.full }}_windows
           # The exe plus what the check produced on it (ag-version.txt,
           # ag-status.txt and their stderr), so a download that misbehaves can be
           # compared against the file as it left the runner.
