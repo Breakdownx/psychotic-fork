@@ -91,6 +91,10 @@ pub struct InstallRow {
     /// The client's own version (Antigravity's, not the fork's). `None` until a
     /// full check has read it.
     pub version: Option<ClientVersion>,
+    /// Not patched, and a binary of it has no place the patch knows: a build of
+    /// Antigravity newer than this unlocker. Said as such rather than as «патч
+    /// не подтверждён», which reads as something the user should retry.
+    pub unsupported: bool,
 }
 
 /// What the VPN measurement found, as the indicator draws it.
@@ -259,6 +263,10 @@ pub enum Cmd {
     /// Re-read the system *including* whether each install is patched, which
     /// means reading every Language Server binary end to end.
     DeepRefresh,
+    /// The same re-read without the «Что изменилось» comparison: what the
+    /// window asks for by itself when the user comes back from System Settings,
+    /// to see whether macOS now lets the patch be written.
+    Recheck,
     Set(Cap, bool),
     AddPath(PathBuf),
     ForgetPath(PathBuf),

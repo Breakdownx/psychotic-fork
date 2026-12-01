@@ -168,6 +168,10 @@ impl App {
         if let Some(note) = note {
             log.push(Level::Warn, note);
         }
+        for n in crate::notices::take() {
+            let level = if n.warn { Level::Warn } else { Level::Info };
+            log.push(level, format!("Пока окно было закрыто ({}): {}", n.at, n.text));
+        }
         // `sudo ./ag_unlocker`: everything here is per user (the installs under
         // ~/.local/share, the systemd user unit, environment.d), and under sudo
         // "the user" is root. A server where root is the user sets no SUDO_USER.

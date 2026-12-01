@@ -142,6 +142,15 @@ fn agree(g: Gender, m: &'static str, f: &'static str, n: &'static str) -> &'stat
     }
 }
 
+/// The client as a notification names it on its own («Antigravity Desktop»),
+/// where the summary's short «Desktop» would lack context.
+pub fn display_name(kind: &str) -> &str {
+    match kind {
+        "Antigravity 2.0" => "Antigravity Desktop",
+        other => other,
+    }
+}
+
 /// The path as the user knows it: the `.app` rather than its `Contents`, the
 /// home folder as `~` (`%LOCALAPPDATA%` and friends on Windows).
 pub fn display_path(path: &Path) -> String {

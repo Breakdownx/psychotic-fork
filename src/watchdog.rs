@@ -142,9 +142,7 @@ fn run() {
             }
             if !updater_active && crate::settings::auto_patch_wanted() {
                 for inst in &installs {
-                    for target in targets(inst) {
-                        inspect(&target, states.entry(target.clone()).or_default());
-                    }
+                    watch_install(inst, &mut states);
                 }
             }
             thread::sleep(FAST_POLL);
@@ -175,9 +173,7 @@ fn run() {
         // which is the fresh install this is also for (D27).
         if crate::settings::auto_patch_wanted() {
             for inst in &installs {
-                for target in targets(inst) {
-                    inspect(&target, states.entry(target.clone()).or_default());
-                }
+                watch_install(inst, &mut states);
             }
         }
 
@@ -242,17 +238,78 @@ fn reopen_app(st: &mut FileState) {
 }
 
 /// One file, one poll.
-fn inspect(target: &Path, st: &mut FileState) {
+/// What one look at a file did that the user should hear about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Noticed {
+    /// The patch went in: after an update, or on a fresh install.
+    Patched,
+    /// A build with no place the patch knows: too new for this unlocker.
+    Unsupported,
+    /// macOS refused the write (App Management). Once per file shape.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    Refused,
+}
+
+/// Looks at every file of one install and tells the user once per install
+/// what happened to it - a client has several binaries, and three
+/// notifications for one update would be noise.
+fn watch_install(inst: &Path, states: &mut HashMap<PathBuf, FileState>) {
+    let mut seen: Vec<Noticed> = Vec::new();
+    for target in targets(inst) {
+        if let Some(n) = inspect(&target, states.entry(target.clone()).or_default()) {
+            if !seen.contains(&n) {
+                seen.push(n);
+            }
+        }
+    }
+    for n in seen {
+        let (text, warn) = notice_text(inst, n);
+        crate::notices::record(&text, warn);
+    }
+}
+
+fn notice_text(inst: &Path, n: Noticed) -> (String, bool) {
+    let kind = crate::installs::install_label(inst);
+    let who = format!(
+        "{}{}",
+        crate::client_check::display_name(kind),
+        match crate::client_check::read(inst, kind) {
+            crate::client_check::ClientVersion::Known(v) => format!(" {v}"),
+            crate::client_check::ClientVersion::Unreadable => String::new(),
+        }
+    );
+    match n {
+        Noticed::Patched => (format!("Автопатч применил патч: {who}"), false),
+        Noticed::Unsupported => (
+            format!(
+                "{who} пока не поддерживается: патч не применён. \
+                 Дождитесь новой версии {}.",
+                crate::update::APP_NAME
+            ),
+            true,
+        ),
+        Noticed::Refused => (
+            format!(
+                "macOS не даёт применить патч к {who}: включите {} в \
+                 «Конфиденциальность и безопасность» → «Управление приложениями».",
+                crate::update::APP_NAME
+            ),
+            true,
+        ),
+    }
+}
+
+fn inspect(target: &Path, st: &mut FileState) -> Option<Noticed> {
     let Some(cur) = stat(target) else {
         // Gone for the moment - an update may be swapping it. Try again next
         // poll; do not clear what we knew.
-        return;
+        return None;
     };
     if st.handled == Some(cur) {
-        return;
+        return None;
     }
     if st.deferred_until.is_some_and(|(shape, until)| shape == cur && Instant::now() < until) {
-        return;
+        return None;
     }
     // Wait for the file to settle: act only once we have seen the same
     // (len, mtime) on two consecutive polls, so a file still being written is
@@ -266,7 +323,7 @@ fn inspect(target: &Path, st: &mut FileState) {
             st.blocked = 0;
             st.blocked_for = None;
         }
-        return;
+        return None;
     }
     st.pending = None;
 
@@ -276,6 +333,7 @@ fn inspect(target: &Path, st: &mut FileState) {
             // current shape and stay quiet.
             st.handled = stat(target).or(Some(cur));
             reopen_app(st);
+            None
         }
         RepatchOutcome::Repatched(n) => {
             log(&format!("patched: {} ({})", show(target), n));
@@ -285,6 +343,7 @@ fn inspect(target: &Path, st: &mut FileState) {
             // moved; re-stat so our own write is not seen as a new change.
             st.handled = stat(target).or(Some(cur));
             reopen_app(st);
+            Some(Noticed::Patched)
         }
         RepatchOutcome::SignatureMissing => {
             log(&format!(
@@ -296,13 +355,16 @@ fn inspect(target: &Path, st: &mut FileState) {
             // build that we might understand) is worth another attempt.
             st.handled = Some(cur);
             reopen_app(st);
+            Some(Noticed::Unsupported)
         }
         RepatchOutcome::Deferred(e) => {
             log(&format!("additive patch deferred, LS left running: {} - {}", show(target), e));
             st.deferred_until = Some((cur, Instant::now() + Duration::from_secs(30)));
+            None
         }
         #[cfg(target_os = "macos")]
         RepatchOutcome::Failed(e) if crate::macos::is_app_management_refusal(&e) => {
+            st.deferred_until = Some((cur, Instant::now() + APP_MGMT_RETRY));
             if st.refused_for != Some(cur) {
                 st.refused_for = Some(cur);
                 log(&format!(
@@ -311,8 +373,9 @@ fn inspect(target: &Path, st: &mut FileState) {
                     show(target),
                     e
                 ));
+                return Some(Noticed::Refused);
             }
-            st.deferred_until = Some((cur, Instant::now() + APP_MGMT_RETRY));
+            None
         }
         // A root-owned install: not this process's to write, and nothing changes
         // that until the file does. Said once per file shape, never retried -
@@ -328,6 +391,7 @@ fn inspect(target: &Path, st: &mut FileState) {
                 e
             ));
             st.handled = Some(cur);
+            None
         }
         RepatchOutcome::Failed(e) => {
             // The file is settled but the write did not land. Usually that is
@@ -361,7 +425,7 @@ fn inspect(target: &Path, st: &mut FileState) {
             let is_native = target.extension().and_then(|e| e.to_str()) != Some("js");
 
             if !is_native || !looks_locked {
-                return;
+                return None;
             }
             if st.blocked >= MAX_LAUNCH_HOLDS {
                 reopen_app(st);
@@ -372,7 +436,7 @@ fn inspect(target: &Path, st: &mut FileState) {
                         show(target)
                     ));
                 }
-                return;
+                return None;
             }
             st.blocked += 1;
             st.blocked_for = Some(cur);
@@ -391,6 +455,7 @@ fn inspect(target: &Path, st: &mut FileState) {
                 st.reopen = Some(app);
             }
             patch_binary::kill_holder(target);
+            None
         }
     }
 }

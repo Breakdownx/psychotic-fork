@@ -97,6 +97,9 @@ pub struct ReleaseAsset {
     pub browser_download_url: String,
     #[serde(default)]
     pub size: u64,
+    /// `sha256:<hex>`, as GitHub publishes it for every release file.
+    #[serde(default)]
+    pub digest: Option<String>,
 }
 
 /// Details of the latest release fetched from the GitHub API.
@@ -255,12 +258,28 @@ fn decode_chunked(raw: &[u8]) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-/// Synchronously fetches the latest release from the GitHub API over HTTPS.
-pub fn fetch_latest_release() -> Result<ReleaseInfo, String> {
-    let mut sock = connect_tcp(API_HOST, 443)?;
+/// One HTTPS GET, the whole response read: status code, headers (lower-cased
+/// names), body with chunked encoding undone. `limit` caps the body.
+struct Response {
+    status: u16,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
 
-    let server_name = ServerName::try_from(API_HOST)
-        .map_err(|e| format!("invalid TLS server name {}: {}", API_HOST, e))?;
+impl Response {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, v)| v.as_str())
+    }
+}
+
+fn get(host: &str, path: &str, accept: &str, limit: usize) -> Result<Response, String> {
+    let mut sock = connect_tcp(host, 443)?;
+
+    let server_name = ServerName::try_from(host.to_string())
+        .map_err(|e| format!("invalid TLS server name {}: {}", host, e))?;
     let mut conn = ClientConnection::new(tls_config(), server_name)
         .map_err(|e| format!("failed to initialize TLS client connection: {}", e))?;
     let mut stream = rustls::Stream::new(&mut conn, &mut sock);
@@ -269,11 +288,12 @@ pub fn fetch_latest_release() -> Result<ReleaseInfo, String> {
         "GET {} HTTP/1.1\r\n\
          Host: {}\r\n\
          User-Agent: ag_unlocker/{}\r\n\
-         Accept: application/vnd.github.v3+json\r\n\
+         Accept: {}\r\n\
          Connection: close\r\n\r\n",
-        api_path(),
-        API_HOST,
-        current_version()
+        path,
+        host,
+        current_version(),
+        accept
     );
 
     stream
@@ -284,14 +304,14 @@ pub fn fetch_latest_release() -> Result<ReleaseInfo, String> {
         .map_err(|e| format!("failed to flush request: {}", e))?;
 
     let mut response_buf = Vec::new();
-    let mut chunk = [0u8; 4096];
+    let mut chunk = [0u8; 16 * 1024];
     loop {
         match stream.read(&mut chunk) {
             Ok(0) => break,
             Ok(n) => {
                 response_buf.extend_from_slice(&chunk[..n]);
-                if response_buf.len() > MAX_BODY {
-                    return Err(format!("response body exceeded limit ({} bytes)", MAX_BODY));
+                if response_buf.len() > limit {
+                    return Err(format!("response body exceeded limit ({} bytes)", limit));
                 }
             }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
@@ -304,7 +324,7 @@ pub fn fetch_latest_release() -> Result<ReleaseInfo, String> {
     }
 
     if response_buf.is_empty() {
-        return Err("empty response received from GitHub API".to_string());
+        return Err(format!("empty response received from {host}"));
     }
 
     let header_delim = response_buf
@@ -312,34 +332,192 @@ pub fn fetch_latest_release() -> Result<ReleaseInfo, String> {
         .position(|w| w == b"\r\n\r\n")
         .ok_or_else(|| "missing header delimiter in HTTP response".to_string())?;
 
-    let header_bytes = &response_buf[..header_delim];
-    let header_str = String::from_utf8_lossy(header_bytes);
+    let header_str = String::from_utf8_lossy(&response_buf[..header_delim]).to_string();
     let body_raw = &response_buf[header_delim + 4..];
 
     let mut lines = header_str.lines();
     let status_line = lines.next().unwrap_or("");
-    if !status_line.contains(" 200") {
-        return Err(format!(
-            "GitHub API returned non-200 status: {}",
-            status_line
-        ));
-    }
+    let status = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|c| c.parse::<u16>().ok())
+        .ok_or_else(|| format!("bad HTTP status line: {status_line}"))?;
+    let headers: Vec<(String, String)> = lines
+        .filter_map(|l| l.split_once(':'))
+        .map(|(n, v)| (n.trim().to_ascii_lowercase(), v.trim().to_string()))
+        .collect();
 
-    let is_chunked = lines.any(|l| {
-        let lower = l.to_ascii_lowercase();
-        lower.starts_with("transfer-encoding:") && lower.contains("chunked")
-    });
-
-    let body_bytes = if is_chunked {
+    let is_chunked = headers
+        .iter()
+        .any(|(n, v)| n == "transfer-encoding" && v.to_ascii_lowercase().contains("chunked"));
+    let body = if is_chunked {
         decode_chunked(body_raw)?
     } else {
         body_raw.to_vec()
     };
+    Ok(Response {
+        status,
+        headers,
+        body,
+    })
+}
 
-    let release: ReleaseInfo = serde_json::from_slice(&body_bytes)
-        .map_err(|e| format!("failed to deserialize release JSON: {}", e))?;
+/// Synchronously fetches the latest release from the GitHub API over HTTPS.
+pub fn fetch_latest_release() -> Result<ReleaseInfo, String> {
+    let resp = get(API_HOST, &api_path(), "application/vnd.github.v3+json", MAX_BODY)?;
+    if resp.status != 200 {
+        return Err(format!("GitHub API returned non-200 status: {}", resp.status));
+    }
+    serde_json::from_slice(&resp.body)
+        .map_err(|e| format!("failed to deserialize release JSON: {}", e))
+}
 
-    Ok(release)
+// ---------------------------------------------------------------------------
+// Installing an update in one click
+// ---------------------------------------------------------------------------
+
+/// The largest file the window will download: the exe is ~10 MB, the DMG
+/// about as much. Far above either, far below anything that could hurt.
+const MAX_DOWNLOAD: usize = 200 * 1024 * 1024;
+
+/// The file of `release` for this platform, by the release naming scheme
+/// (`AG_Unlocker_<version>.exe` / `.dmg`). `None` where there is no such file
+/// - Linux, or an older release named another way - and the window then
+/// opens the release page as before.
+pub fn platform_asset(release: &ReleaseInfo) -> Option<&ReleaseAsset> {
+    let name = asset_name_for(release.display_version())?;
+    release.assets.iter().find(|a| a.name == name)
+}
+
+fn asset_name_for(version: &str) -> Option<String> {
+    if cfg!(windows) {
+        Some(format!("AG_Unlocker_{version}.exe"))
+    } else if cfg!(target_os = "macos") {
+        Some(format!("AG_Unlocker_{version}.dmg"))
+    } else {
+        None
+    }
+}
+
+/// Only GitHub serves a release file: its own host, and the storage host it
+/// redirects to. A redirect anywhere else is refused.
+fn allowed_download_host(host: &str) -> bool {
+    host == "github.com" || host.ends_with(".githubusercontent.com")
+}
+
+fn split_https(url: &str) -> Result<(String, String), String> {
+    let rest = url
+        .strip_prefix("https://")
+        .ok_or_else(|| format!("не HTTPS: {url}"))?;
+    let (host, path) = match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, "/"),
+    };
+    if host.is_empty() || host.contains(['@', ':']) {
+        return Err(format!("неожиданный адрес: {url}"));
+    }
+    Ok((host.to_ascii_lowercase(), path.to_string()))
+}
+
+/// The `sha256:<hex>` GitHub publishes for the asset, as lower-case hex.
+fn expected_sha256(asset: &ReleaseAsset) -> Option<String> {
+    let hex = asset.digest.as_deref()?.strip_prefix("sha256:")?;
+    (hex.len() == 64 && hex.chars().all(|c| c.is_ascii_hexdigit())).then(|| hex.to_ascii_lowercase())
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    hex::encode(Sha256::digest(bytes))
+}
+
+/// Downloads `asset` into `dir` and checks it against the SHA-256 GitHub
+/// published for it. Without a published digest nothing is downloaded: the
+/// file is going to be opened or run, and HTTPS alone says only where it came
+/// from, not that it is the file that was released.
+pub fn download(asset: &ReleaseAsset, dir: &std::path::Path) -> Result<PathBuf, String> {
+    let expected = expected_sha256(asset)
+        .ok_or_else(|| "у файла релиза нет контрольной суммы".to_string())?;
+    let mut url = asset.browser_download_url.clone();
+    let mut body = None;
+    for _ in 0..5 {
+        let (host, path) = split_https(&url)?;
+        if !allowed_download_host(&host) {
+            return Err(format!("загрузка с {host} не разрешена"));
+        }
+        let resp = get(&host, &path, "application/octet-stream", MAX_DOWNLOAD)?;
+        match resp.status {
+            200 => {
+                body = Some(resp.body);
+                break;
+            }
+            301 | 302 | 303 | 307 | 308 => {
+                url = resp
+                    .header("location")
+                    .ok_or("переадресация без адреса")?
+                    .to_string();
+            }
+            code => return Err(format!("GitHub ответил {code}")),
+        }
+    }
+    let body = body.ok_or("слишком много переадресаций")?;
+    if sha256_hex(&body) != expected {
+        return Err("контрольная сумма не совпала, файл не сохранён".to_string());
+    }
+    // A plain file name from our own release, but checked anyway: it becomes
+    // a path.
+    if asset.name.contains(['/', '\\']) || asset.name.starts_with('.') {
+        return Err(format!("неожиданное имя файла: {}", asset.name));
+    }
+    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let dest = dir.join(&asset.name);
+    let mut tmp = dest.as_os_str().to_os_string();
+    tmp.push(".part");
+    let tmp = PathBuf::from(tmp);
+    fs::write(&tmp, &body).map_err(|e| format!("{}: {e}", tmp.display()))?;
+    fs::rename(&tmp, &dest).map_err(|e| {
+        fs::remove_file(&tmp).ok();
+        format!("{}: {e}", dest.display())
+    })?;
+    Ok(dest)
+}
+
+/// Where a downloaded update goes: the user's Downloads folder.
+pub fn downloads_dir() -> PathBuf {
+    let home = std::env::var_os("USERPROFILE")
+        .filter(|_| cfg!(windows))
+        .or_else(|| std::env::var_os("HOME"))
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    home.join("Downloads")
+}
+
+/// Opens the downloaded update the way it installs: the DMG is mounted and
+/// shown in Finder (drag to Applications), the exe is started - and, being a
+/// newer copy of this window, closes this one (`instances`).
+pub fn open_downloaded(path: &std::path::Path) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        let status = std::process::Command::new("/usr/bin/open")
+            .arg(path)
+            .status()
+            .map_err(|e| e.to_string())?;
+        if !status.success() {
+            return Err(format!("open вернул {status}"));
+        }
+    }
+    #[cfg(windows)]
+    {
+        std::process::Command::new(path)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+    }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    {
+        let _ = path;
+        return Err("на этой системе обновление устанавливается вручную".into());
+    }
+    #[allow(unreachable_code)]
+    Ok(())
 }
 
 /// Checks for updates respecting `CHECK_INTERVAL` (8 hours).
@@ -526,7 +704,8 @@ mod tests {
                 {
                     "name": "AG_2.11.0_4.exe",
                     "browser_download_url": "https://example.com/AG.exe",
-                    "size": 12345
+                    "size": 12345,
+                    "digest": "sha256:00"
                 }
             ]
         }"#;
@@ -536,6 +715,78 @@ mod tests {
         assert_eq!(rel.display_version(), "2.11.0_4");
         assert_eq!(rel.assets.len(), 1);
         assert_eq!(rel.assets[0].name, "AG_2.11.0_4.exe");
+    }
+
+    #[test]
+    fn the_update_file_is_picked_by_the_release_naming_scheme() {
+        let mut rel = release("v1.0.1", Some("2026-12-02T10:00:00Z"));
+        let asset = |name: &str| ReleaseAsset {
+            name: name.into(),
+            browser_download_url: format!("https://github.com/o/r/releases/download/v1.0.1/{name}"),
+            size: 1,
+            digest: None,
+        };
+        rel.assets = ["AG_Unlocker_1.0.1.exe", "AG_Unlocker_1.0.1.dmg", "AG_Unlocker_1.0.1_macOS.zip"]
+            .iter()
+            .map(|n| asset(n))
+            .collect();
+        let picked = platform_asset(&rel).map(|a| a.name.as_str());
+        if cfg!(windows) {
+            assert_eq!(picked, Some("AG_Unlocker_1.0.1.exe"));
+        } else if cfg!(target_os = "macos") {
+            assert_eq!(picked, Some("AG_Unlocker_1.0.1.dmg"));
+        } else {
+            assert_eq!(picked, None);
+        }
+        // A release named the old way offers no file; the page opens instead.
+        rel.assets = vec![asset("Psychotic_AG_Fork.dmg"), asset("AG_1.0.0.exe")];
+        assert!(platform_asset(&rel).is_none());
+    }
+
+    #[test]
+    fn a_download_goes_only_to_github_and_needs_a_digest() {
+        assert!(allowed_download_host("github.com"));
+        assert!(allowed_download_host("release-assets.githubusercontent.com"));
+        assert!(allowed_download_host("objects.githubusercontent.com"));
+        assert!(!allowed_download_host("githubusercontent.com.evil.example"));
+        assert!(!allowed_download_host("example.com"));
+        assert_eq!(
+            split_https("https://github.com/o/r/releases/download/v1/a.dmg").unwrap(),
+            ("github.com".to_string(), "/o/r/releases/download/v1/a.dmg".to_string())
+        );
+        assert!(split_https("http://github.com/x").is_err());
+        assert!(split_https("https://user@github.com/x").is_err());
+
+        let mut a = ReleaseAsset {
+            name: "AG_Unlocker_1.0.1.dmg".into(),
+            browser_download_url: "https://github.com/x".into(),
+            size: 0,
+            digest: None,
+        };
+        assert_eq!(expected_sha256(&a), None);
+        let dir = std::env::temp_dir().join(format!("ag_dl_{}", std::process::id()));
+        assert!(download(&a, &dir).unwrap_err().contains("контрольной суммы"));
+        a.digest = Some(format!("sha256:{}", "AB".repeat(32)));
+        assert_eq!(expected_sha256(&a), Some("ab".repeat(32)));
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert!(!dir.exists());
+    }
+
+    /// Downloads the published v1.0.0 exe and checks it against its digest.
+    ///
+    ///     cargo test downloads_a_real_release_file -- --ignored
+    #[test]
+    #[ignore = "downloads a release file from GitHub; requires internet access"]
+    fn downloads_a_real_release_file() {
+        let rel = fetch_latest_release().expect("latest release");
+        let asset = rel.assets.iter().find(|a| a.name.ends_with(".exe")).expect("an exe");
+        let dir = std::env::temp_dir().join(format!("ag_dl_live_{}", std::process::id()));
+        let path = download(asset, &dir).expect("downloaded");
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), asset.size);
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

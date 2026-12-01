@@ -93,6 +93,8 @@ struct Ctx {
     /// same reason as `patched_seen`: a cheap refresh shows them without
     /// starting `agy --version` again.
     versions_seen: HashMap<PathBuf, ClientVersion>,
+    /// Installs the last deep pass found unsupported (`InstallRow::unsupported`).
+    unsupported_seen: std::collections::HashSet<PathBuf>,
     /// Every install the last deep pass found - each copy, not one per kind as
     /// the rows - with its version. Taken by «Проверить» for its comparison.
     clients_found: Option<Vec<crate::client_check::Found>>,
@@ -190,6 +192,7 @@ fn run_worker(
         settings: Settings::load(),
         patched_seen: HashMap::new(),
         versions_seen: HashMap::new(),
+        unsupported_seen: Default::default(),
         clients_found: None,
         vpn: None,
         last: None,
@@ -258,6 +261,10 @@ fn run_worker(
                 // stops on its own.
                 ctx.dns_probe.1 = relay;
                 push_status(&mut ctx, Scan::Settings);
+            }
+            Cmd::Recheck => {
+                let _busy = ctx.busy_with("Проверка установок");
+                push_status(&mut ctx, Scan::Deep);
             }
             Cmd::DeepRefresh => {
                 let _busy = ctx.busy_with("Проверка установок");
@@ -668,10 +675,17 @@ fn read_status(ctx: &mut Ctx, deep: bool) -> Status {
     let settings = &ctx.settings;
     let patched_seen = &ctx.patched_seen;
     let versions_seen = &ctx.versions_seen;
+    let unsupported_seen = &ctx.unsupported_seen;
     let ((installs, found), watchdog, dns_probe, relay_outdated) =
         std::thread::scope(|scope| {
-            let installs = scope
-                .spawn(move || collect_installs(settings, deep, patched_seen, versions_seen));
+            let installs = scope.spawn(move || {
+                let seen = Seen {
+                    patched: patched_seen,
+                    versions: versions_seen,
+                    unsupported: unsupported_seen,
+                };
+                collect_installs(settings, deep, &seen)
+            });
             let watchdog = scope.spawn(move || read_watchdog(admin));
             let dns_probe = scope.spawn(probe_dns);
             let relay_outdated = scope.spawn(background::relay_is_outdated);
@@ -684,6 +698,11 @@ fn read_status(ctx: &mut Ctx, deep: bool) -> Status {
         });
     ctx.dns_probe = dns_probe;
     if deep {
+        ctx.unsupported_seen = installs
+            .iter()
+            .filter(|r| r.unsupported)
+            .filter_map(|r| r.path.clone())
+            .collect();
         ctx.versions_seen = found
             .iter()
             .map(|f| (f.path.clone(), f.version.clone()))
@@ -906,13 +925,20 @@ const INSTALL_KINDS: [&str; 4] = [
     "Antigravity для VS Code",
 ];
 
+/// What the last deep pass learned, for a cheap pass to show without reading
+/// the binaries again.
+struct Seen<'a> {
+    patched: &'a HashMap<PathBuf, bool>,
+    versions: &'a HashMap<PathBuf, ClientVersion>,
+    unsupported: &'a std::collections::HashSet<PathBuf>,
+}
+
 /// The rows of the paths list, and - on a deep pass - every install found with
 /// its client version, for «Проверить» to compare (`client_check`).
 fn collect_installs(
     settings: &Settings,
     deep: bool,
-    seen: &HashMap<PathBuf, bool>,
-    versions: &HashMap<PathBuf, ClientVersion>,
+    seen: &Seen,
 ) -> (Vec<InstallRow>, Vec<crate::client_check::Found>) {
     // A path the user pointed at wins over one the scan found: pointing at it is
     // what they do when the scan picked the wrong copy.
@@ -940,6 +966,7 @@ fn collect_installs(
                 manual,
                 path: Some(path),
                 version: None,
+                unsupported: false,
             },
             None => InstallRow {
                 label,
@@ -947,6 +974,7 @@ fn collect_installs(
                 manual: false,
                 path: None,
                 version: None,
+                unsupported: false,
             },
         });
     }
@@ -963,6 +991,7 @@ fn collect_installs(
             manual: true,
             path: Some(path.clone()),
             version: None,
+            unsupported: false,
         });
     }
 
@@ -999,16 +1028,28 @@ fn collect_installs(
             } else {
                 Some(state.fully_patched())
             };
+            row.unsupported = is_unsupported(&state);
         } else {
-            row.patched = seen.get(&path).copied();
+            row.patched = seen.patched.get(&path).copied();
+            row.unsupported = seen.unsupported.contains(&path);
         }
         row.version = if deep {
             found.iter().find(|f| f.path == path).map(|f| f.version.clone())
         } else {
-            versions.get(&path).cloned()
+            seen.versions.get(&path).cloned()
         };
     }
     (rows, found)
+}
+
+/// Not fully patched, and at least one binary has neither the original nor the
+/// patched name: this unlocker does not know that build of Antigravity.
+fn is_unsupported(state: &patch_binary::InstallState) -> bool {
+    !state.fully_patched()
+        && state
+            .files
+            .iter()
+            .any(|(_, s)| *s == patch_binary::FileState::SignatureMissing)
 }
 
 /// «Что изменилось с прошлой проверки?»: compares what the deep pass of
@@ -1918,6 +1959,7 @@ mod tests {
             settings: Settings::load(),
             patched_seen: HashMap::new(),
             versions_seen: HashMap::new(),
+            unsupported_seen: Default::default(),
             clients_found: None,
             vpn: Some(VpnSeen::None),
             last: None,
@@ -2001,6 +2043,19 @@ mod tests {
             dns_state(true, true, true, Some(VpnSeen::CarryingClient), true, true),
             State::On
         );
+    }
+
+    #[test]
+    fn a_build_with_no_known_signature_is_unsupported_not_unpatched() {
+        use patch_binary::{FileState, InstallState};
+        let state = |files: Vec<FileState>| InstallState {
+            files: files.into_iter().map(|s| (PathBuf::from("x"), s)).collect(),
+        };
+        assert!(is_unsupported(&state(vec![FileState::SignatureMissing])));
+        assert!(is_unsupported(&state(vec![FileState::Patched, FileState::SignatureMissing])));
+        assert!(!is_unsupported(&state(vec![FileState::Unpatched])));
+        assert!(!is_unsupported(&state(vec![FileState::Patched])));
+        assert!(!is_unsupported(&state(vec![])));
     }
 
     /// «Проверить» end to end, through the worker exactly as the window drives

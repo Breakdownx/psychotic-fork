@@ -2,7 +2,9 @@
 
 use eframe::egui;
 
-use super::install_status::{install_name, patch_label, scanning, status_color};
+use super::install_status::{
+    app_management_hint, install_name, patch_label, scanning, status_color, unsupported_note,
+};
 use crate::client_check::Tone;
 use crate::gui::{theme, widgets, App};
 use crate::ops::{CheckSummary, ClientVersion, Cmd, InstallRow};
@@ -58,6 +60,12 @@ pub(super) fn overview(app: &mut App, ui: &mut egui::Ui) {
         app.worker.send(Cmd::DeepRefresh);
     }
     ui.add_space(5.0);
+    if !app.notices.is_empty() {
+        if notices_card(ui, &app.notices) {
+            app.notices.clear();
+        }
+        ui.add_space(8.0);
+    }
     let Some(status) = &app.status else {
         scanning(ui);
         return;
@@ -67,9 +75,13 @@ pub(super) fn overview(app: &mut App, ui: &mut egui::Ui) {
         ui.add_space(8.0);
     }
     installation_list(ui, &status.installs);
-    if let Some(note) = status.app_management_note() {
+    for note in status.installs.iter().filter_map(unsupported_note) {
         ui.add_space(8.0);
         widgets::hint(ui, &note);
+    }
+    if let Some(note) = status.app_management_note() {
+        ui.add_space(8.0);
+        app_management_hint(app, ui, &note);
     }
 }
 
@@ -129,6 +141,31 @@ fn paint_overview_banner(ui: &egui::Ui, rect: egui::Rect, colors: &theme::Palett
         corners.to_vec(),
         egui::Stroke::new(1.0, colors.line),
     ));
+}
+
+/// What the background auto-patch did while the window was closed. Returns
+/// true when the user dismisses it.
+fn notices_card(ui: &mut egui::Ui, notices: &[crate::notices::Notice]) -> bool {
+    let colors = theme::palette(ui);
+    widgets::card(ui, |ui| {
+        ui.spacing_mut().item_spacing.y = 4.0;
+        ui.label(
+            egui::RichText::new("Пока окно было закрыто")
+                .size(13.0)
+                .color(colors.muted),
+        );
+        for n in notices {
+            let color = if n.warn { colors.warn } else { colors.text };
+            ui.horizontal_wrapped(|ui| {
+                widgets::dot(ui, if n.warn { colors.warn } else { colors.ok });
+                if !n.at.is_empty() {
+                    ui.label(egui::RichText::new(&n.at).size(13.0).color(colors.muted));
+                }
+                ui.label(egui::RichText::new(&n.text).size(14.0).color(color));
+            });
+        }
+        widgets::ghost(ui, "Понятно").clicked()
+    })
 }
 
 /// «Что изменилось с прошлой проверки?» - a line per change, above the list.
@@ -217,7 +254,7 @@ fn installation_list(ui: &mut egui::Ui, rows: &[InstallRow]) {
                     }
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let color = status_color(row.patched, colors);
+                    let color = status_color(row, colors);
                     egui::Frame::new()
                         .fill(colors.card.lerp_to_gamma(color, 0.09))
                         .corner_radius(4)
@@ -226,7 +263,7 @@ fn installation_list(ui: &mut egui::Ui, rows: &[InstallRow]) {
                             ui.horizontal(|ui| {
                                 widgets::dot(ui, color);
                                 ui.label(
-                                    egui::RichText::new(patch_label(row.patched))
+                                    egui::RichText::new(patch_label(row))
                                         .size(13.0)
                                         .color(color),
                                 );
@@ -255,6 +292,7 @@ mod tests {
             patched,
             manual: false,
             version: None,
+            unsupported: false,
         };
         let rows = [
             row("Antigravity 2.0", Some("Desktop"), Some(false)),
@@ -306,6 +344,53 @@ mod tests {
         );
         assert_eq!(position("версия 2.35.2") + 1, position("Патч не подтверждён"));
         assert_eq!(position("Antigravity CLI") + 1, position("версию прочитать не удалось"));
+
+        // A build the unlocker does not know says so instead of «не подтверждён».
+        let mut unknown = rows.clone();
+        unknown[0].unsupported = true;
+        let labels = drawn_text(&unknown);
+        assert!(labels.iter().any(|s| s == "Версия не поддерживается"));
+        assert!(!labels.iter().any(|s| s == "Патч не подтверждён"));
+    }
+
+    #[test]
+    fn what_auto_patch_did_meanwhile_is_listed_with_its_time() {
+        use crate::notices::Notice;
+        let notices = vec![
+            Notice {
+                at: "30.11 в 14:05".into(),
+                text: "Автопатч применил патч: Antigravity Desktop 2.36.0".into(),
+                warn: false,
+            },
+            Notice {
+                at: "30.11 в 15:10".into(),
+                text: "Antigravity IDE 2.37.0 пока не поддерживается".into(),
+                warn: true,
+            },
+        ];
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let output = ctx.run_ui(Default::default(), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| super::notices_card(ui, &notices));
+        });
+        let labels: Vec<String> = output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+                _ => None,
+            })
+            .collect();
+        output.drop_without_applying_deltas();
+        for want in [
+            "Пока окно было закрыто",
+            "30.11 в 14:05",
+            "Автопатч применил патч: Antigravity Desktop 2.36.0",
+            "Antigravity IDE 2.37.0 пока не поддерживается",
+            "Понятно",
+        ] {
+            assert!(labels.iter().any(|s| s == want), "{want} not in {labels:?}");
+        }
     }
 
     #[test]

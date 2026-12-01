@@ -2,7 +2,7 @@
 
 use eframe::egui;
 
-use super::install_status::{install_name, patch_label, scanning, status_color};
+use super::install_status::{app_management_hint, install_name, patch_label, scanning, status_color};
 use crate::gui::{theme, widgets, App};
 use crate::ops::{Cap, Cmd, InstallRow, State};
 
@@ -39,7 +39,7 @@ pub(super) fn installs(app: &mut App, ui: &mut egui::Ui) {
         app.worker.send(Cmd::Set(Cap::ClientPatch, on));
     }
     if let Some(note) = status.app_management_note() {
-        widgets::hint(ui, &note);
+        app_management_hint(app, ui, &note);
     }
     ui.add_space(10.0);
     widgets::card(ui, |ui| {
@@ -66,9 +66,9 @@ fn integration_row(app: &mut App, ui: &mut egui::Ui, row: &InstallRow) {
             if let Some(path) = &row.path {
                 label.on_hover_text(path.display().to_string());
                 ui.label(
-                    egui::RichText::new(patch_label(row.patched))
+                    egui::RichText::new(patch_label(row))
                         .size(12.0)
-                        .color(status_color(row.patched, colors)),
+                        .color(status_color(row, colors)),
                 );
             } else {
                 widgets::hint(ui, "Не найдено");

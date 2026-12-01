@@ -37,6 +37,7 @@ mod macos;
 mod net;
 #[cfg(not(target_os = "windows"))]
 mod netif;
+mod notices;
 mod ops;
 mod patch_binary;
 mod patch_ide;

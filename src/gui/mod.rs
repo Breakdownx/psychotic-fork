@@ -21,6 +21,16 @@ use crate::update::{self, ReleaseInfo};
 const WIN_W: f32 = 680.0;
 const WIN_H: f32 = 435.0;
 
+/// The one-click update, as the banner shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum UpdateStep {
+    Idle,
+    Downloading,
+    /// Downloaded, checked and opened; what the user does next.
+    Opened(String),
+    Failed(String),
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum Screen {
     Main,
@@ -33,6 +43,9 @@ pub struct App {
     /// Raised once a newer release is on GitHub and retained across pages.
     update: Option<ReleaseInfo>,
     update_rx: Receiver<ReleaseInfo>,
+    /// Where the one-click update is.
+    update_step: UpdateStep,
+    download_rx: Option<Receiver<Result<std::path::PathBuf, String>>>,
 
     worker: Worker,
     events: Receiver<Event>,
@@ -40,6 +53,9 @@ pub struct App {
     /// What the last «Проверить» found changed; shown above the overview list
     /// until the next check.
     check: Option<ops::CheckSummary>,
+    /// What the background auto-patch recorded while the window was closed
+    /// (`notices`), shown on «Обзор» until the user dismisses it.
+    notices: Vec<crate::notices::Notice>,
 
     log: Journal,
     /// Ctrl+A over the journal. Our own, because egui's label selection is per
@@ -49,6 +65,11 @@ pub struct App {
     main_view: main_view::ViewState,
     path_dialog: Option<String>,
     path_dialog_error: Option<String>,
+    /// Set by the App Management button: re-check the installs the next time
+    /// the window gets focus back, i.e. when the user returns from Settings.
+    recheck_on_focus: bool,
+    /// Whether the window had focus last frame, to see it come back.
+    was_focused: bool,
     /// Frames drawn so far, up to the few it takes to call the renderer proven
     /// (`renderer::confirm`).
     frames: u8,
@@ -77,20 +98,32 @@ impl App {
         let settings = Settings::load();
         theme::set_preference(&cc.egui_ctx, settings.theme);
         worker.send(Cmd::UiReady);
+        // Taken once per window: the journal keeps them, the card can be closed.
+        let notices = crate::notices::take();
+        let mut log = Journal::default();
+        for n in &notices {
+            let level = if n.warn { ops::Level::Warn } else { ops::Level::Info };
+            log.push(level, format!("Пока окно было закрыто ({}): {}", n.at, n.text));
+        }
         Self {
             screen: Screen::Main,
             update: None,
             update_rx,
+            update_step: UpdateStep::Idle,
+            download_rx: None,
             worker,
             events,
             status: None,
             check: None,
-            log: Journal::default(),
+            notices,
+            log,
             log_all_selected: false,
             busy: None,
             main_view: main_view::ViewState::default(),
             path_dialog: None,
             path_dialog_error: None,
+            recheck_on_focus: false,
+            was_focused: true,
             frames: 0,
             theme: settings.theme,
         }
@@ -101,39 +134,135 @@ impl App {
     }
 
     /// The update banner remains available above the main controls.
-    fn update_banner(&self, ui: &mut egui::Ui) {
-        let Some(rel) = &self.update else { return };
+    ///
+    /// Where the release has this platform's file, one click downloads it,
+    /// checks its digest and opens it: the DMG mounts in Finder, the exe starts
+    /// and closes this window. Otherwise - Linux, a release named another way,
+    /// a failed download - the release page opens, as it always did.
+    fn update_banner(&mut self, ui: &mut egui::Ui) {
+        let Some(rel) = self.update.clone() else { return };
+        let colors = theme::palette(ui);
+        let version = rel.display_version().to_string();
+        let asset = update::platform_asset(&rel).cloned();
+
+        match &self.update_step {
+            UpdateStep::Downloading => {
+                ui.horizontal(|ui| {
+                    ui.add(egui::Spinner::new().size(14.0));
+                    ui.label(format!("Скачиваем {} {version}…", update::APP_NAME));
+                });
+                ui.add_space(10.0);
+                return;
+            }
+            UpdateStep::Opened(note) => {
+                widgets::hint(ui, note);
+                ui.add_space(10.0);
+                return;
+            }
+            UpdateStep::Failed(error) => {
+                let error = error.clone();
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        egui::RichText::new(format!("Не удалось установить обновление: {error}."))
+                            .color(colors.warn),
+                    );
+                    if widgets::ghost(ui, "Открыть страницу релиза").clicked() {
+                        crate::utils::open_url(&update::releases_latest_url());
+                    }
+                });
+                ui.add_space(10.0);
+                return;
+            }
+            UpdateStep::Idle => {}
+        }
+
         // Named as the fork's own: this is an update of this application, never
         // of Desktop, IDE or CLI, whose versions the overview shows.
+        let action = if asset.is_some() { " · Скачать и установить" } else { "" };
         let label = format!(
-            "⬆  Доступна новая версия {} — {}",
-            update::APP_NAME,
-            rel.display_version()
+            "⬆  Доступна новая версия {} — {version}{action}",
+            update::APP_NAME
         );
-        let colors = theme::palette(ui);
         let btn = egui::Button::new(egui::RichText::new(label).color(colors.on_accent))
             .fill(colors.accent)
             .corner_radius(egui::CornerRadius::same(theme::RADIUS_SMALL))
             .min_size(egui::vec2(ui.available_width(), 32.0));
-        if ui
-            .add(btn)
+        let clicked = ui
+            .add_enabled(!self.is_busy(), btn)
             .on_hover_text(format!(
                 "Обновление самого анлокера (у вас {}). Версии Desktop, IDE и CLI оно не меняет.",
                 update::app_title()
             ))
-            .clicked()
-        {
-            // Always /latest, never the tag URL from the API response: the point
-            // is to land the user on whatever is newest when they click, not on
-            // the release this process happened to see hours ago.
-            crate::utils::open_url(&update::releases_latest_url());
+            .clicked();
+        if clicked {
+            match asset {
+                Some(asset) => self.start_download(asset, ui.ctx().clone()),
+                // Always /latest, never the tag URL from the API response: the
+                // point is to land the user on whatever is newest when they
+                // click, not on the release this process saw hours ago.
+                None => crate::utils::open_url(&update::releases_latest_url()),
+            }
         }
         ui.add_space(10.0);
+    }
+
+    fn start_download(&mut self, asset: update::ReleaseAsset, ctx: egui::Context) {
+        let (tx, rx) = channel();
+        self.download_rx = Some(rx);
+        self.update_step = UpdateStep::Downloading;
+        let spawned = std::thread::Builder::new()
+            .name("update-download".into())
+            .spawn(move || {
+                let result = update::download(&asset, &update::downloads_dir())
+                    .and_then(|path| update::open_downloaded(&path).map(|()| path));
+                let _ = tx.send(result);
+                ctx.request_repaint();
+            });
+        if spawned.is_err() {
+            self.update_step = UpdateStep::Failed("не удалось запустить загрузку".into());
+        }
+    }
+
+    /// The user went to System Settings from the App Management note; now the
+    /// window has focus again, so ask whether macOS lets the patch in now.
+    fn recheck_when_back(&mut self, ctx: &egui::Context) {
+        let focused = ctx.input(|i| i.viewport().focused).unwrap_or(true);
+        if focused && !self.was_focused && self.recheck_on_focus && !self.is_busy() {
+            self.recheck_on_focus = false;
+            self.busy = Some("Проверка установок".into());
+            self.worker.send(Cmd::Recheck);
+        }
+        self.was_focused = focused;
     }
 
     fn drain_events(&mut self) {
         while let Ok(rel) = self.update_rx.try_recv() {
             self.update = Some(rel);
+        }
+        if let Some(rx) = &self.download_rx {
+            if let Ok(result) = rx.try_recv() {
+                self.download_rx = None;
+                self.update_step = match result {
+                    Ok(path) => {
+                        let shown = crate::utils::mask_path(&path.display().to_string());
+                        self.log.push(ops::Level::Ok, format!("Обновление скачано и проверено: {shown}"));
+                        UpdateStep::Opened(if cfg!(windows) {
+                            "Новая версия запущена, это окно закроется само. Файл сохранён в «Загрузках»."
+                                .to_string()
+                        } else {
+                            format!(
+                                "Образ открыт в Finder. Закройте это окно, затем перетащите {} \
+                                 из образа в «Программы» с заменой и откройте приложение снова.",
+                                update::APP_NAME
+                            )
+                        })
+                    }
+                    Err(e) => {
+                        self.log.push(ops::Level::Warn, format!("Обновление не установлено: {e}"));
+                        UpdateStep::Failed(e)
+                    }
+                };
+            }
         }
         while let Ok(ev) = self.events.try_recv() {
             match ev {
@@ -166,6 +295,7 @@ impl eframe::App for App {
             renderer::confirm();
         }
         self.drain_events();
+        self.recheck_when_back(ui.ctx());
 
         match self.screen {
             Screen::Main => {
