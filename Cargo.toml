@@ -16,11 +16,6 @@ rustls = { version = "0.23", default-features = false, features = ["std", "ring"
 webpki-roots = "1"
 # Copying the journal and diagnostics to the clipboard.
 arboard = { version = "3.6", default-features = false }
-# The one socket `TcpStream` cannot build: IP_UNICAST_IF has to be set before
-# `connect`, and std creates and connects in one call. Pins the relay's own
-# connections to the ISP link while a VPN holds the default route (`net.rs`),
-# the same way every UDP resolver query already is (I4). Small, no runtime.
-socket2 = { version = "0.6", features = ["all"] }
 # The terminal UI (`--tui`; on Linux also any start with no graphical session,
 # e.g. a server over SSH; on Windows also the fallback when no renderer opens a
 # window). Only the crossterm backend - no widgets beyond the core set.
@@ -41,6 +36,9 @@ ratatui = { version = "0.30", default-features = false, features = ["crossterm"]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Threading", "Win32_System_RemoteDesktop", "Win32_System_Diagnostics_Debug"] }
 eframe = { version = "0.36", default-features = false, features = ["accesskit", "default_fonts", "links", "wgpu_no_default_features", "glow"] }
 wgpu = { version = "30", default-features = false, features = ["std", "parking_lot", "wgsl", "dx12"] }
+# «Проверить маршрут к Google» builds the sockaddr it hands to
+# `GetBestInterfaceEx` (`route_check.rs`).
+socket2 = { version = "0.6", features = ["all"] }
 
 [target.'cfg(not(windows))'.dependencies]
 # getifaddrs/if_nametoindex and the sockaddr layouts for `netif.rs` (interfaces

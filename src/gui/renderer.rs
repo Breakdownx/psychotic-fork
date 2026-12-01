@@ -179,7 +179,7 @@ pub fn dev_break_frame() {
 // ---------------------------------------------------------------------------
 
 fn record_path() -> std::path::PathBuf {
-    crate::dns_forwarder::log_dir().join("renderer.txt")
+    crate::utils::data_dir().join("renderer.txt")
 }
 
 /// `ok <kind> <version>` or `trying <kind> <version>`, one line.

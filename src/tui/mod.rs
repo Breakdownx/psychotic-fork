@@ -109,7 +109,6 @@ pub fn run(note: Option<String>) -> Result<(), String> {
 /// A line being typed into, drawn as a box over the list.
 enum Input {
     Path { text: String, error: Option<String> },
-    CustomDns { text: String },
 }
 
 /// One selectable line of the main list.
@@ -118,13 +117,7 @@ enum Row {
     /// The status card's one action, when it has one.
     Action(Action),
     Cap(Cap),
-    /// The DNS bypass switch.
-    Bypass,
     Install(usize),
-    /// The fold over «Настройки для опытных».
-    Advanced,
-    Provider(usize),
-    CustomDnsText,
     Report,
 }
 
@@ -137,7 +130,7 @@ struct App {
     status: Option<Status>,
     gate: gate::View,
     gate_at: Instant,
-    gate_rx: Receiver<gate::Signal>,
+    gate_rx: Receiver<gate::View>,
     log: Journal,
     busy: Option<String>,
 
@@ -147,7 +140,6 @@ struct App {
     /// found), and an index would then point a keystroke at the row that slid
     /// into its place - a different switch than the one on screen.
     selected: Row,
-    advanced: bool,
     input: Option<Input>,
     /// A line in place of the key hints for a few seconds: what just happened.
     toast: Option<(String, Instant)>,
@@ -204,7 +196,6 @@ impl App {
             busy: None,
             list,
             selected: Row::Cap(Cap::ClientPatch),
-            advanced: false,
             input: None,
             toast: None,
             quit: false,
@@ -247,15 +238,9 @@ impl App {
             self.update = Some(rel);
             any = true;
         }
-        while let Ok(signal) = self.gate_rx.try_recv() {
-            match signal {
-                gate::Signal::Gate(view) => {
-                    self.gate = view;
-                    self.gate_at = Instant::now();
-                }
-                // The worker owns that measurement (I59), as in the window.
-                gate::Signal::MeasureVpn => self.worker.send(Cmd::RemeasureVpn),
-            }
+        while let Ok(view) = self.gate_rx.try_recv() {
+            self.gate = view;
+            self.gate_at = Instant::now();
             any = true;
         }
         while let Ok(ev) = self.events.try_recv() {
@@ -304,20 +289,14 @@ impl App {
 
     fn on_paste(&mut self, text: &str) {
         let text = text.trim();
-        if let Some(
-            Input::Path { text: t, .. }
-            | Input::CustomDns { text: t },
-        ) = &mut self.input
-        {
+        if let Some(Input::Path { text: t, .. }) = &mut self.input {
             t.push_str(text);
         }
     }
 
     fn on_input_key(&mut self, k: KeyEvent, ctrl: bool) {
         let Some(input) = &mut self.input else { return };
-        let text = match input {
-            Input::Path { text, .. } | Input::CustomDns { text } => text,
-        };
+        let Input::Path { text, .. } = input;
         match k.code {
             KeyCode::Esc => self.input = None,
             KeyCode::Enter => self.submit_input(),
@@ -346,9 +325,6 @@ impl App {
                         })
                     }
                 }
-            }
-            Some(Input::CustomDns { text }) => {
-                self.worker.send(Cmd::SetCustomDns(text.trim().to_string()))
             }
             None => {}
         }
@@ -390,8 +366,6 @@ impl App {
                 | KeyCode::Char(' ')
                 | KeyCode::Char('x')
                 | KeyCode::Delete
-                | KeyCode::Char('+')
-                | KeyCode::Char('-')
         );
         if acts_on_row && !still_there {
             self.go(&rows, at);
@@ -414,17 +388,11 @@ impl App {
             // всё» closes Antigravity, and neither belongs to a stray keystroke
             // when the card says there is nothing to do.
             KeyCode::Char('a') => self.act_if_offered(Action::EnableAll),
-            KeyCode::Char('r') => self.act_if_offered(Action::Repair),
             KeyCode::Char('v') => self.act_if_offered(Action::Verify),
             KeyCode::Char('o') if report::ENABLED => self.save_report(),
             KeyCode::Char('x') | KeyCode::Delete => {
                 if let Some(Row::Install(i)) = row {
                     self.forget_install(i);
-                }
-            }
-            KeyCode::Char('+') | KeyCode::Char('-') => {
-                if let Some(Row::Provider(i)) = row {
-                    self.move_provider(i, k.code == KeyCode::Char('-'));
                 }
             }
             _ => {}
@@ -457,35 +425,9 @@ impl App {
                 }
                 self.worker.send(Cmd::Set(cap, !state.is_on()));
             }
-            Row::Bypass => {
-                if self.busy_refusal() {
-                    return;
-                }
-                let on = !self.status.as_ref().is_some_and(|s| s.bypass_on());
-                self.worker.send(Cmd::Set(Cap::Dns, on));
-            }
             Row::Install(i) => {
                 let text = self.install_path(i).unwrap_or_default();
                 self.input = Some(Input::Path { text, error: None });
-            }
-            Row::Advanced => self.advanced = !self.advanced,
-            Row::Provider(i) => {
-                if self.busy_refusal() {
-                    return;
-                }
-                if let Some(p) = self.status.as_ref().and_then(|s| s.providers.get(i)) {
-                    if !p.available {
-                        self.toast("Свой DNS не задан — добавьте сервер в поле ниже.");
-                        return;
-                    }
-                    self.worker
-                        .send(Cmd::SetProvider(p.name.clone(), !p.enabled));
-                }
-            }
-            Row::CustomDnsText => {
-                self.input = Some(Input::CustomDns {
-                    text: self.custom_dns_text(),
-                })
             }
             Row::Report => self.save_report(),
         }
@@ -506,7 +448,6 @@ impl App {
         }
         match action {
             Action::EnableAll => self.worker.send(Cmd::EnableAll),
-            Action::Repair => self.worker.send(Cmd::Repair),
             Action::Elevate => {
                 #[cfg(windows)]
                 if crate::utils::relaunch_elevated_with("--tui") {
@@ -546,34 +487,6 @@ impl App {
         }
     }
 
-    fn move_provider(&mut self, i: usize, up: bool) {
-        let Some(s) = self.status.as_ref() else {
-            return;
-        };
-        let mut order: Vec<String> = s.providers.iter().map(|p| p.name.clone()).collect();
-        let j = if up {
-            i.checked_sub(1)
-        } else {
-            Some(i + 1).filter(|j| *j < order.len())
-        };
-        let Some(j) = j else { return };
-        order.swap(i, j);
-        // Moved locally too, so the selection can follow the row before the
-        // worker's snapshot comes back with the same order.
-        if let Some(s) = self.status.as_mut() {
-            s.providers.swap(i, j);
-        }
-        self.selected = Row::Provider(j);
-        self.worker.send(Cmd::ReorderProviders(order));
-    }
-
-    fn custom_dns_text(&self) -> String {
-        self.status
-            .as_ref()
-            .map(|s| s.custom_dns_text.clone())
-            .unwrap_or_default()
-    }
-
     /// The window's «Сохранить отчёт». The file is the deliverable - a report
     /// pasted into a chat is a wall of text that arrives truncated - so it goes
     /// to the Desktop, and to the state directory when there is no Desktop to
@@ -585,7 +498,7 @@ impl App {
         let saved = crate::utils::desktop_dir()
             .and_then(|dir| crate::utils::save_text_file(&dir, crate::utils::REPORT_FILE, &text))
             .or_else(|| {
-                let dir = crate::dns_forwarder::log_dir();
+                let dir = crate::utils::data_dir();
                 std::fs::create_dir_all(&dir).ok();
                 crate::utils::save_text_file(&dir, crate::utils::REPORT_FILE, &text)
             });
@@ -618,23 +531,9 @@ impl App {
             rows.push(Row::Action(a));
         }
         rows.push(Row::Cap(Cap::ClientPatch));
-        if cfg!(target_os = "windows") {
-            rows.push(Row::Bypass);
-        }
         rows.push(Row::Cap(Cap::Watchdog));
         let installs = self.status.as_ref().map_or(0, |s| s.installs.len());
         rows.extend((0..installs).map(Row::Install));
-        if cfg!(target_os = "windows") {
-            rows.push(Row::Advanced);
-        }
-        if self.advanced && cfg!(target_os = "windows") {
-            let providers = self.status.as_ref().map_or(0, |s| s.providers.len());
-            rows.extend((0..providers).map(Row::Provider));
-            if providers > 0 {
-                rows.push(Row::Cap(Cap::DnsRotation));
-            }
-            rows.push(Row::CustomDnsText);
-        }
         if report::ENABLED {
             rows.push(Row::Report);
         }

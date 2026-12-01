@@ -38,7 +38,7 @@ pub fn run(manual: &[PathBuf]) -> Vec<String> {
     if errors.is_empty() {
         for dir in [
             crate::background::install_dir(),
-            crate::dns_forwarder::log_dir(),
+            crate::utils::data_dir(),
         ] {
             if let Err(e) = remove_owned_dir(&dir) {
                 errors.push(e);
@@ -127,11 +127,10 @@ fn stop_clients() -> Vec<String> {
     Vec::new()
 }
 
+/// The DNS bypass an older build installed: its rules, hosts block, routes and
+/// relay task (`legacy_dns`).
 fn remove_network() -> Vec<String> {
-    crate::dns::remove_dns_nrpt_checked()
-        .err()
-        .into_iter()
-        .collect()
+    crate::legacy_dns::remove().err().into_iter().collect()
 }
 
 fn remove_environment() -> Vec<String> {

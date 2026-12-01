@@ -79,7 +79,7 @@ pub struct App {
     /// window ages the copy rather than being sent a fresh one every tick.
     gate: crate::gate::View,
     gate_at: Instant,
-    gate_rx: Receiver<crate::gate::Signal>,
+    gate_rx: Receiver<crate::gate::View>,
     route: RouteCheck,
     /// Set by a fresh refusal while draining, acted on with the context in hand.
     wants_route_check: bool,
@@ -129,8 +129,7 @@ impl App {
         theme::set_preference(&cc.egui_ctx, settings.theme);
         worker.send(Cmd::UiReady);
         // Refusals and answers in Antigravity's log, for the «Доступ к Google»
-        // card. The watcher's VPN re-measure requests are for the Windows DNS
-        // layer and are not acted on here.
+        // card.
         let (gate_tx, gate_rx) = channel();
         let gate_ctx = cc.egui_ctx.clone();
         crate::gate::spawn_watch(gate_tx, Box::new(move || gate_ctx.request_repaint()));
@@ -347,41 +346,39 @@ impl App {
                 };
             }
         }
-        while let Ok(signal) = self.gate_rx.try_recv() {
-            if let crate::gate::Signal::Gate(view) = signal {
-                let fresh = view.seen.is_some()
-                    && match &self.route {
-                        RouteCheck::Idle => true,
-                        RouteCheck::Running(_) => false,
-                        RouteCheck::Done { at, .. } => at.elapsed() >= AUTO_CHECK_GAP,
-                    };
-                // What the API answered, each distinct answer once per run of
-                // refusals: a blocked client's background polls are refused
-                // every few seconds with the same words.
-                if view.seen.is_none() {
-                    self.logged_answers.clear();
+        while let Ok(view) = self.gate_rx.try_recv() {
+            let fresh = view.seen.is_some()
+                && match &self.route {
+                    RouteCheck::Idle => true,
+                    RouteCheck::Running(_) => false,
+                    RouteCheck::Done { at, .. } => at.elapsed() >= AUTO_CHECK_GAP,
+                };
+            // What the API answered, each distinct answer once per run of
+            // refusals: a blocked client's background polls are refused
+            // every few seconds with the same words.
+            if view.seen.is_none() {
+                self.logged_answers.clear();
+            }
+            for (_, answer) in view.refusal_answers.iter().rev() {
+                if !self.logged_answers.contains(answer) {
+                    self.log
+                        .push(ops::Level::Warn, format!("Ответ API Google — {}", answer.text()));
+                    self.logged_answers.push(answer.clone());
                 }
-                for (_, answer) in view.refusal_answers.iter().rev() {
-                    if !self.logged_answers.contains(answer) {
-                        self.log
-                            .push(ops::Level::Warn, format!("Ответ API Google — {}", answer.text()));
-                        self.logged_answers.push(answer.clone());
-                    }
-                }
-                if view.seen.is_some()
-                    && self.gate.seen.is_none()
-                    && view.refusal_answers.is_empty()
-                {
-                    self.log.push(
-                        ops::Level::Warn,
-                        "API Google отказал Antigravity по региону".into(),
-                    );
-                }
-                self.gate = view;
-                self.gate_at = Instant::now();
-                if fresh {
-                    self.wants_route_check = true;
-                }
+            }
+            if view.seen.is_some()
+                && self.gate.seen.is_none()
+                && view.refusal_answers.is_empty()
+            {
+                self.log.push(
+                    ops::Level::Warn,
+                    "API Google отказал Antigravity по региону".into(),
+                );
+            }
+            self.gate = view;
+            self.gate_at = Instant::now();
+            if fresh {
+                self.wants_route_check = true;
             }
         }
         if let RouteCheck::Running(rx) = &self.route {
@@ -440,7 +437,7 @@ impl eframe::App for App {
                     .show(ui, |ui| {
                         widgets::card(ui, |ui| {
                             ui.heading("Анлокер полностью деактивирован");
-                            ui.label("Патчи, обход ошибки 400 и фоновые службы удалены.");
+                            ui.label("Патчи и фоновые службы удалены.");
                             if widgets::primary(ui, "Закрыть", true).clicked() {
                                 ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
                             }

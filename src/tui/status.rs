@@ -8,15 +8,11 @@
 //! * **One action at most, and a real one.** A card that says what is wrong
 //!   carries the button that fixes it, or says plainly that there is nothing
 //!   to press.
-//! * DNS service health and client model answers are separate observations.
 
 use std::time::Duration;
 
 use crate::gate::View;
 use crate::ops::{Cap, Status};
-
-pub const VPN_TRAFFIC_NOTICE: &str = "Трафик анлокера идёт через VPN.\n\
-    Если возникают ошибки, добавьте анлокер в исключения приложения VPN.";
 
 /// How the card is coloured, and how loud it is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,8 +34,6 @@ pub enum Action {
     EnableAll,
     /// Restart this program elevated.
     Elevate,
-    /// Reinstall and restart the service.
-    Repair,
     /// Open Google's verification page (`Facts::verify`) in the browser.
     Verify,
 }
@@ -49,7 +43,6 @@ impl Action {
         match self {
             Action::EnableAll => "Включить всё",
             Action::Elevate => "Перезапустить от имени администратора",
-            Action::Repair => "Починить",
             Action::Verify => "Пройти верификацию в браузере",
         }
     }
@@ -73,35 +66,13 @@ pub struct Facts {
     pub installs_found: bool,
     /// The account patch is on everywhere it can be.
     pub patch_on: bool,
-    /// The Windows DNS integration is on.
-    pub bypass_on: bool,
-    /// DNS integration is available on this platform.
-    pub bypass_available: bool,
-    pub relay_running: bool,
-    pub relay_uses_vpn: bool,
-    pub relay_outdated: bool,
-    /// Our DNS rules are in. Without them nothing on the machine asks the
-    /// service anything, however healthy it is.
-    pub rules: bool,
-    /// The relay's record is fresh, i.e. it is alive and saying what it does.
-    pub relay_reporting: bool,
+    /// Auto-patch is on.
+    pub watchdog_on: bool,
     /// The newest refusal in a client log (over the same twelve hours as
     /// `answer`): how long ago, and how many lines in the last ten minutes.
     pub refusal: Option<(Duration, usize)>,
     /// The newest model answer in a client log, how long ago.
     pub answer: Option<Duration>,
-    /// What keeps the DNS relay off `127.0.0.53:53`. This listener cannot be
-    /// moved - the NRPT rules name an address, not a port -
-    /// so naming the holder is the whole of what can be done about it.
-    pub dns_blocked: Option<crate::gate::Blocker>,
-    /// The relay has run for minutes and nothing on the internet answered it.
-    pub cut_off: bool,
-    /// Whether this window itself reaches the internet - asked only while the
-    /// relay is cut off, and what tells "no internet" from "something blocks
-    /// the relay alone".
-    pub net_ok: Option<bool>,
-    /// The relay's own exe: the file an antivirus exception has to name.
-    pub relay_exe: String,
     /// The newest time Google asked for the account to be verified: how long
     /// ago, and the page it gave. `headline` decides whether it still stands.
     pub verify: Option<(Duration, String)>,
@@ -149,28 +120,13 @@ impl Facts {
             .refused_long
             .map(|x| (aged(x.ago), gate.seen.map_or(0, |s| s.count)));
         let answer = gate.answered.map(|x| aged(x.ago));
-        // The relay's record is only worth anything while the relay runs: a record
-        // outlives its writer by up to `STALE_AFTER`, and "обход перехватил" about a
-        // dead service is the worst sentence this card could say (I58).
-        let relay = gate.relay.as_ref().filter(|_| s.relay_running);
         Facts {
             admin: s.admin || !cfg!(target_os = "windows"),
             installs_found: s.installs.iter().any(|r| r.path.is_some()),
             patch_on: s.client_patch.is_on(),
-            bypass_on: s.bypass_on(),
-            bypass_available: cfg!(target_os = "windows"),
-            relay_running: s.relay_running,
-            relay_uses_vpn: s.relay_running && relay.is_some_and(|r| r.vpn_traffic),
-            relay_outdated: s.relay_outdated,
-            // Rules are only owed while the DNS switch is on.
-            rules: s.rules || !s.dns.is_on() || !cfg!(target_os = "windows"),
-            relay_reporting: relay.is_some(),
+            watchdog_on: s.watchdog.is_on(),
             refusal,
             answer,
-            dns_blocked: blocker(relay, "dns"),
-            cut_off: relay.is_some_and(crate::gate::Report::cut_off),
-            net_ok: gate.net_ok,
-            relay_exe: relay.map(|r| r.exe.clone()).unwrap_or_default(),
             verify: gate.verify.as_ref().map(|v| (aged(v.ago), v.url.clone())),
             overloaded: gate
                 .overloaded
@@ -183,35 +139,6 @@ impl Facts {
     }
 }
 
-fn blocker(relay: Option<&crate::gate::Report>, what: &str) -> Option<crate::gate::Blocker> {
-    relay?.blockers.iter().find(|b| b.what == what).cloned()
-}
-
-/// A provider's name as it is shown: an acronym stays one, anything else gets
-/// one capital.
-pub fn provider_name(name: &str) -> String {
-    // Keep the built-in provider name as its owner writes it.
-    match name {
-        "dns-ai.ru" => return "DNS-AI.ru".to_string(),
-        _ => {}
-    }
-    let lead: String = name.chars().take_while(|c| c.is_alphabetic()).collect();
-    if lead.eq_ignore_ascii_case("dns") {
-        return name.to_uppercase();
-    }
-    let mut chars = name.chars();
-    match chars.next() {
-        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
-        None => String::new(),
-    }
-}
-
-/// The master switch of the bypass: what it is called and what it does.
-pub const BYPASS_TEXT: (&str, &str) = (
-    "Обход через DNS",
-    "Настраивает DNS для серверов Google через выбранные DNS-серверы.",
-);
-
 /// Labels and descriptions for the switches in the terminal.
 pub fn switch_text(cap: Cap) -> (&'static str, &'static str) {
     match cap {
@@ -223,124 +150,13 @@ pub fn switch_text(cap: Cap) -> (&'static str, &'static str) {
             "Автопатч",
             "Сам накладывает патч на найденный Antigravity — сразу после установки и после каждого обновления, которое его стирает.",
         ),
-        Cap::Dns => (
-            "Обход через DNS",
-            "Служба на этом компьютере отвечает на имена двух серверов Google и держит их \
-             разрешающимися через сервисы разблокировки. Без неё обход не работает.",
-        ),
-        Cap::DnsRotation => (
-            "Ротация между серверами",
-            "Включено: запрос идёт ко всем включённым серверам, ответ сверяется \
-             с эталонным резолвером. Выключено: используется только первый \
-             включённый в списке, запасных не будет.",
-        ),
     }
-}
-
-/// The card for a listener the relay could not bind, by what stopped it.
-///
-/// Every text ends in something the user can do; the relay retries each minute,
-/// so the fixes that need no restart say so.
-fn blocked(b: &crate::gate::Blocker, exe: &str) -> Headline {
-    let port = b.addr.rsplit(':').next().unwrap_or(&b.addr);
-    let effect = "DNS-обход не работает";
-    // Port 53 held by a service is the one case where the image name is worse
-    // than useless: it is `svchost.exe`, which the user cannot act on. What
-    // actually holds it is nearly always Internet Connection Sharing, started
-    // behind the user's back by the Hyper-V default switch, the mobile hotspot
-    // or a virtual machine - so that is what the card says instead.
-    let system_holder = b.by.is_empty() || b.by.eq_ignore_ascii_case("svchost.exe");
-    if b.what == "dns" && b.cause == "held" && system_holder {
-        return Headline {
-            tone: Tone::Action,
-            title: format!("Порт {port} занят системной службой"),
-            detail: format!(
-                "Порт {port} держит системная служба Windows, поэтому {effect}. Обычно это \
-                 «Общий доступ к подключению к Интернету (ICS)» — его включают Hyper-V, \
-                 мобильный хот-спот и виртуальные машины. Откройте «Службы», остановите \
-                 «Общий доступ к подключению к Интернету (ICS)» и поставьте тип запуска \
-                 «Отключена». Обход займёт порт сам в течение минуты."
-            ),
-            action: Some(Action::Repair),
-        };
-    }
-    let (title, detail) = match b.cause.as_str() {
-        "held" => {
-            let who = if b.by.is_empty() {
-                "другая программа".to_string()
-            } else {
-                format!("программа «{}»", b.by)
-            };
-            (
-                format!("Порт {port} занят другой программой"),
-                format!(
-                    "Порт {port} на этом компьютере занимает {who}, поэтому {effect}. Закройте её \
-                     или отключите в ней DNS-сервер — обход сам займёт порт в течение минуты. \
-                     Или нажмите «Починить»."
-                ),
-            )
-        }
-        "reserved" => (
-            format!("Windows закрыла порт {port}"),
-            format!(
-                "Порт {port} зарезервирован системой — так делают Hyper-V, WSL и Docker, — \
-                 поэтому {effect}. Откройте командную строку от имени администратора, выполните \
-                 «net stop winnat», затем «net start winnat» и нажмите «Починить»."
-            ),
-        ),
-        "denied" => (
-            "Антивирус блокирует обход".to_string(),
-            format!(
-                "Антивирус или файрвол не даёт службе обхода открыть порт {port}, поэтому \
-                 {effect}. Добавьте в исключения антивируса файл {} — обход заработает сам в \
-                 течение минуты. Или нажмите «Починить».",
-                exe_or_default(exe)
-            ),
-        ),
-        _ => (
-            format!("Порт {port} недоступен"),
-            format!(
-                "Служба обхода не может открыть порт {port} ({}), поэтому {effect}. Нажмите \
-                 «Починить».{}",
-                b.error,
-                super::report::when_stuck()
-            ),
-        ),
-    };
-    Headline {
-        tone: Tone::Action,
-        title,
-        detail,
-        action: Some(Action::Repair),
-    }
-}
-
-/// The relay's exe as it reported it, or where it is installed by default.
-fn exe_or_default(exe: &str) -> String {
-    if !exe.is_empty() {
-        exe.to_string()
-    } else {
-        r"C:\ProgramData\AGUnlocker\ag_dns.exe".to_string()
-    }
-}
-
-/// One blocker as a line of the report: what, where, why.
-pub fn blocker_line(b: &crate::gate::Blocker) -> String {
-    let what = "DNS-релей";
-    let why = match b.cause.as_str() {
-        "held" if !b.by.is_empty() => format!("порт занят программой «{}»", b.by),
-        "held" => "порт занят другой программой".to_string(),
-        "reserved" => "порт зарезервирован Windows (Hyper-V/WSL/Docker)".to_string(),
-        "denied" => "доступ запрещён — антивирус или файрвол".to_string(),
-        _ => "причина не определена".to_string(),
-    };
-    format!("{what} ({}): {why} — {}", b.addr, b.error)
 }
 
 pub fn headline(f: &Facts) -> Headline {
     // Nothing to work on. Said first: every other card assumes Antigravity is
     // installed, and a button that patches nothing is not an action.
-    if !f.installs_found && !f.patch_on && !f.bypass_on {
+    if !f.installs_found && !f.patch_on {
         return Headline {
             tone: Tone::Off,
             title: "Antigravity не найден".into(),
@@ -351,7 +167,7 @@ pub fn headline(f: &Facts) -> Headline {
     }
 
     // Google itself stopped the account until it is verified. Above everything
-    // the bypass says: no route and no switch changes this, only the user in a
+    // else: no switch changes this, only the user in a
     // browser - and the client does not always offer the button for it.
     // Only while nothing has answered since: an answer after it means the
     // account was verified, whatever the log still says.
@@ -374,7 +190,7 @@ pub fn headline(f: &Facts) -> Headline {
         };
     }
 
-    // Google errors the bypass cannot fix and must not be blamed for: both mean
+    // Google errors the patch cannot fix and must not be blamed for: both mean
     // the request got past the gate. Only while nothing has answered since.
     let unanswered = |ago: Duration| f.answer.is_none_or(|a| a > ago);
     let unauthorized = f
@@ -386,7 +202,7 @@ pub fn headline(f: &Facts) -> Headline {
             title: "Antigravity нужно перезайти в аккаунт".into(),
             detail: format!(
                 "Google отвечает ошибкой 401 — {}: учётные данные Antigravity перестали \
-                 совпадать. Выйдите из аккаунта в Antigravity и войдите заново. Обход эту \
+                 совпадать. Выйдите из аккаунта в Antigravity и войдите заново. Анлокер эту \
                  ошибку не исправит.",
                 ago_text(ago)
             ),
@@ -407,26 +223,12 @@ pub fn headline(f: &Facts) -> Headline {
             tone: Tone::Action,
             title: "Серверы Google перегружены".into(),
             detail: format!(
-                "Google отвечает ошибкой 503 — {}: нет свободных мощностей{which}. Обход тут ни \
+                "Google отвечает ошибкой 503 — {}: нет свободных мощностей{which}. Анлокер тут ни \
                  при чём — запрос до Google дошёл. Рекомендуется выбрать в Antigravity другую \
                  модель или повторить позже.",
                 ago_text(*ago)
             ),
             action: None,
-        };
-    }
-
-    // The bypass needs an administrator to install and to repair. Asked for
-    // only when there is something it would install or repair.
-    let service_broken = f.bypass_available && f.bypass_on && (!f.relay_running || f.relay_outdated || !f.rules);
-    if f.bypass_available && !f.admin && (!f.bypass_on || service_broken) {
-        return Headline {
-            tone: Tone::Action,
-            title: "Нужны права администратора".into(),
-            detail: "Без них обход ошибки 400 не установить и не починить. Разблокировка входа \
-                     работает и так."
-                .into(),
-            action: Some(Action::Elevate),
         };
     }
 
@@ -472,74 +274,26 @@ pub fn headline(f: &Facts) -> Headline {
         };
     }
 
-    if !f.patch_on || (f.bypass_available && !f.bypass_on) {
-        let what = match (f.patch_on, f.bypass_on || !f.bypass_available) {
-            (false, false) => "Разблокировка входа и обход ошибки 400 выключены.",
-            (false, true) => "Разблокировка входа выключена.",
-            _ => "Обход ошибки 400 выключен.",
-        };
-        let closes = if f.patch_on {
-            ""
-        } else {
-            " Antigravity закроется на пару секунд."
-        };
+    if !f.patch_on {
         return Headline {
             tone: Tone::Off,
             title: "Включено не всё".into(),
-            detail: format!("{what}{closes}"),
+            detail: "Разблокировка входа выключена. Antigravity закроется на пару секунд.".into(),
             action: Some(Action::EnableAll),
         };
     }
 
-    if service_broken {
+    // Auto-patch on Windows is a machine task: without an administrator the
+    // patch works, but an update of Antigravity will wipe it unnoticed.
+    if !f.admin && !f.watchdog_on {
         return Headline {
             tone: Tone::Action,
-            title: if !f.relay_running {
-                "Служба обхода не работает".into()
-            } else if f.relay_outdated {
-                "Служба обхода устарела".into()
-            } else {
-                "Служба обхода работает не полностью".into()
-            },
-            detail: "Без неё ошибка 400 не обходится. Кнопка переустановит и запустит её.".into(),
-            action: Some(Action::Repair),
+            title: "Нужны права администратора".into(),
+            detail: "Без них не включить автопатч, и обновление Antigravity сотрёт патч. \
+                     Разблокировка входа работает и так."
+                .into(),
+            action: Some(Action::Elevate),
         };
-    }
-
-    // A blocked DNS listener names a fixable cause before the generic cut-off verdict.
-    if let Some(b) = f.dns_blocked.as_ref().filter(|_| f.bypass_available) {
-        return blocked(b, &f.relay_exe);
-    }
-    if f.bypass_available && f.cut_off {
-        match f.net_ok {
-            Some(true) => {
-                return Headline {
-                    tone: Tone::Action,
-                    title: "Антивирус или файрвол не пропускает обход".into(),
-                    detail: format!(
-                        "Служба обхода уже несколько минут не может соединиться ни с одним \
-                         сервером, хотя у других программ интернет есть. Так бывает, когда её \
-                         блокирует антивирус или файрвол. Добавьте в исключения антивируса и в \
-                         разрешённые программы файрвола файл {} и нажмите «Починить».",
-                        exe_or_default(&f.relay_exe)
-                    ),
-                    action: Some(Action::Repair),
-                }
-            }
-            Some(false) => {
-                return Headline {
-                    tone: Tone::Off,
-                    title: "Нет подключения к интернету".into(),
-                    detail: "Ни служба обхода, ни анлокер не могут соединиться с серверами в \
-                             интернете. Проверьте подключение. Если интернет есть — антивирус \
-                             или файрвол мог заблокировать обе программы: добавьте их в \
-                             исключения."
-                        .into(),
-                    action: None,
-                }
-            }
-            None => {}
-        }
     }
 
     // A refusal newer than the newest answer is the live problem.
@@ -550,14 +304,6 @@ pub fn headline(f: &Facts) -> Headline {
     };
     if refused_last {
         let (ago, lines) = f.refusal.unwrap_or_default();
-        if !f.bypass_available {
-            return Headline {
-                tone: Tone::Action,
-                title: "Ошибка 400 в Antigravity".into(),
-                detail: format!("Google отклонил запрос {}. Проверьте подключение Antigravity и настройки VPN; DNS-обход доступен только в Windows.", ago_text(ago)),
-                action: None,
-            };
-        }
         if ago > REFUSAL_RECENT {
             return Headline {
                 tone: Tone::Wait,
@@ -565,7 +311,7 @@ pub fn headline(f: &Facts) -> Headline {
                 detail: format!(
                     "Последний раз была ошибка 400 — {}, и после неё модель не отвечала. \
                      Отправьте сообщение в Antigravity ещё раз; если ошибка повторится, \
-                     проверьте DNS-сервер и настройки VPN.",
+                     проверьте настройки VPN.",
                     ago_text(ago)
                 ),
                 action: None,
@@ -576,9 +322,8 @@ pub fn headline(f: &Facts) -> Headline {
                 tone: Tone::Action,
                 title: "Ошибка 400 повторяется".into(),
                 detail: format!(
-                    "Последняя — {}. Проверьте выбранный DNS-сервер. \
-                     Если у вас включён VPN, попробуйте сменить сервер \
-                     и отправьте сообщение ещё раз.{}",
+                    "Последняя — {}. Проверьте, что Antigravity идёт через VPN \
+                     с выходом в разрешённой стране, и отправьте сообщение ещё раз.{}",
                     ago_text(ago),
                     super::report::when_stuck()
                 ),
@@ -588,7 +333,7 @@ pub fn headline(f: &Facts) -> Headline {
         return Headline {
             tone: Tone::Action,
             title: "Ошибка 400 в Antigravity".into(),
-            detail: format!("Google отклонил запрос {}. Проверьте DNS-сервер и настройки VPN. Отправьте сообщение ещё раз.", ago_text(ago)),
+            detail: format!("Google отклонил запрос {}. Проверьте подключение Antigravity и настройки VPN. Отправьте сообщение ещё раз.", ago_text(ago)),
             action: None,
         };
     }
@@ -602,27 +347,9 @@ pub fn headline(f: &Facts) -> Headline {
         };
     }
 
-    if f.bypass_available && !f.relay_reporting {
-        return Headline {
-            tone: Tone::Wait,
-            title: "Служба запускается".into(),
-            detail: "Это занимает до минуты. Потом напишите что-нибудь в Antigravity.".into(),
-            action: None,
-        };
-    }
-
-    if !f.bypass_available {
-        return Headline {
-            tone: Tone::Wait,
-            title: "Патч входа включён".into(),
-            detail: "Патч применён к найденным установкам Antigravity. DNS-обход доступен только в Windows.".into(),
-            action: None,
-        };
-    }
-
     Headline {
         tone: Tone::Wait,
-        title: "Всё включено".into(),
+        title: "Патч входа включён".into(),
         detail: "Напишите что-нибудь в чат Antigravity — здесь появится подтверждение, что модель \
                  ответила."
             .into(),
@@ -676,12 +403,7 @@ mod tests {
             admin: true,
             installs_found: true,
             patch_on: true,
-            bypass_on: true,
-            bypass_available: true,
-            relay_running: true,
-            relay_outdated: false,
-            rules: true,
-            relay_reporting: true,
+            watchdog_on: true,
             ..Facts::default()
         }
     }
@@ -815,32 +537,22 @@ mod tests {
     fn switched_off_offers_the_one_button_and_warns_when_it_closes_antigravity() {
         let f = Facts {
             patch_on: false,
-            bypass_on: false,
             ..working()
         };
         let h = headline(&f);
         assert_eq!(h.action, Some(Action::EnableAll));
         assert!(h.detail.contains("закроется"), "{}", h.detail);
-        // Only the bypass off: nothing gets closed.
-        let f = Facts {
-            bypass_on: false,
-            ..working()
-        };
-        let h = headline(&f);
-        assert_eq!(h.action, Some(Action::EnableAll));
-        assert!(!h.detail.contains("закроется"), "{}", h.detail);
     }
 
     #[test]
     fn without_admin_the_button_is_elevation_but_only_when_there_is_work_for_it() {
         let f = Facts {
             admin: false,
-            bypass_on: false,
+            watchdog_on: false,
             ..working()
         };
         assert_eq!(headline(&f).action, Some(Action::Elevate));
-        // Everything is installed and running: an unelevated window has nothing
-        // to ask for.
+        // Everything is on: an unelevated window has nothing to ask for.
         let f = Facts {
             admin: false,
             answer: Some(secs(30)),
@@ -850,34 +562,10 @@ mod tests {
     }
 
     #[test]
-    fn a_dead_or_old_service_is_repaired_by_one_button() {
-        let f = Facts {
-            relay_running: false,
-            ..working()
-        };
-        let h = headline(&f);
-        assert_eq!((h.tone, h.action), (Tone::Action, Some(Action::Repair)));
-        let f = Facts {
-            relay_outdated: true,
-            ..working()
-        };
-        assert_eq!(headline(&f).title, "Служба обхода устарела");
-        // Running, current, and still useless: nothing asks it anything.
-        let f = Facts {
-            rules: false,
-            ..working()
-        };
-        let h = headline(&f);
-        assert_eq!(h.action, Some(Action::Repair));
-        assert_eq!(h.title, "Служба обхода работает не полностью");
-    }
-
-    #[test]
     fn nothing_installed_is_said_without_a_button() {
         let f = Facts {
             installs_found: false,
             patch_on: false,
-            bypass_on: false,
             ..working()
         };
         let h = headline(&f);
@@ -908,104 +596,17 @@ mod tests {
     }
 
     #[test]
-    fn an_acronym_stays_an_acronym_and_everything_else_gets_one_capital() {
-        assert_eq!(provider_name("dns-ai.ru"), "DNS-AI.ru");
-        assert_eq!(provider_name("свой DNS"), "Свой DNS");
-        assert_eq!(provider_name("dns.example"), "DNS.EXAMPLE");
-        // Must not panic on a name the pool could grow later.
-        assert_eq!(provider_name(""), "");
-        assert_eq!(provider_name("1.1.1.1"), "1.1.1.1");
-    }
-
-    fn blocker(what: &str, cause: &str, by: &str) -> crate::gate::Blocker {
-        crate::gate::Blocker {
-            what: what.into(),
-            addr: "127.0.0.53:53".into(),
-            cause: cause.into(),
-            by: by.into(),
-            error: "os error 10013".into(),
-        }
-    }
-
-    /// A DNS listener the relay cannot bind is said with the fix, even while the
-    /// model still answers through what is left of the bypass.
-    #[test]
-    fn a_blocked_dns_listener_says_what_to_add_to_the_antivirus() {
-        let f = Facts {
-            answer: Some(secs(5)),
-            dns_blocked: Some(blocker("dns", "denied", "")),
-            relay_exe: r"C:\ProgramData\AGUnlocker\ag_dns.exe".into(),
-            ..working()
-        };
-        let h = headline(&f);
-        assert_eq!(h.tone, Tone::Action);
-        assert_eq!(h.title, "Антивирус блокирует обход");
-        assert!(
-            h.detail.contains(r"C:\ProgramData\AGUnlocker\ag_dns.exe"),
-            "{}",
-            h.detail
-        );
-        assert!(h.detail.contains("53"), "{}", h.detail);
-        assert_eq!(h.action, Some(Action::Repair));
-    }
-
-    #[test]
-    fn unavailable_dns_does_not_request_a_missing_service() {
-        let f = Facts {
-            bypass_available: false,
-            bypass_on: false,
-            relay_running: false,
-            relay_reporting: false,
-            rules: false,
-            ..working()
-        };
-        let h = headline(&f);
+    fn set_up_and_unproven_says_the_patch_is_on_and_offers_nothing() {
+        let h = headline(&working());
         assert_eq!(h.title, "Патч входа включён");
         assert_eq!(h.action, None);
-        let refused = headline(&Facts { refusal: Some((secs(5), 4)), ..f });
+        let refused = headline(&Facts { refusal: Some((secs(5), 4)), ..working() });
         assert_eq!(refused.title, "Ошибка 400 в Antigravity");
         assert_eq!(refused.action, None);
     }
 
-    #[test]
-    fn a_reserved_dns_port_asks_for_winnat_to_be_restarted() {
-        let f = Facts {
-            dns_blocked: Some(blocker("dns", "reserved", "")),
-            ..working()
-        };
-        let h = headline(&f);
-        assert_eq!(h.title, "Windows закрыла порт 53");
-        assert!(h.detail.contains("net stop winnat"));
-    }
-
-    /// A relay nothing answers: blocked if this window gets out, offline if it
-    /// does not, and no verdict before the window has asked.
-    #[test]
-    fn a_cut_off_relay_is_told_apart_from_a_machine_with_no_internet() {
-        let blocked = Facts {
-            cut_off: true,
-            net_ok: Some(true),
-            ..working()
-        };
-        let h = headline(&blocked);
-        assert_eq!(h.title, "Антивирус или файрвол не пропускает обход");
-        assert_eq!(h.action, Some(Action::Repair));
-        let offline = Facts {
-            cut_off: true,
-            net_ok: Some(false),
-            ..working()
-        };
-        assert_eq!(headline(&offline).title, "Нет подключения к интернету");
-        let unasked = Facts {
-            cut_off: true,
-            net_ok: None,
-            ..working()
-        };
-        assert_eq!(headline(&unasked).title, "Всё включено");
-    }
-
     /// Google stopped the account: the card says so above everything, red, with
-    /// the one button that helps - even with the bypass switched off, which has
+    /// the one button that helps - even with the patch switched off, which has
     /// nothing to do with it.
     #[test]
     fn a_verification_demand_tops_the_card_until_an_answer_follows() {
@@ -1013,7 +614,7 @@ mod tests {
         let asked = Facts {
             verify: Some((secs(120), url.clone())),
             answer: Some(secs(900)),
-            bypass_on: false,
+            patch_on: false,
             ..working()
         };
         let h = headline(&asked);
@@ -1034,7 +635,7 @@ mod tests {
         assert_ne!(headline(&stale).action, Some(Action::Verify));
     }
 
-    /// A 503 is Google out of capacity, not the bypass: the card says to pick
+    /// A 503 is Google out of capacity, not the patch: the card says to pick
     /// another model, and lets go once a model answers or a 400 comes after it.
     #[test]
     fn a_503_asks_for_another_model_until_an_answer_follows() {

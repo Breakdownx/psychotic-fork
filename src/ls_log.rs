@@ -233,8 +233,7 @@ fn profile_root() -> Option<PathBuf> {
     std::env::var("APPDATA").ok().map(PathBuf::from)
 }
 
-/// Linux keeps the same layout under `~/.config`; nothing tails it there yet
-/// because the DNS layer it would steer is not ported, but the path is right.
+/// Linux keeps the same layout under `~/.config`.
 /// macOS: Electron keeps the profile under `~/Library/Application Support`.
 #[cfg(target_os = "macos")]
 fn profile_root() -> Option<PathBuf> {

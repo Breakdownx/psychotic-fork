@@ -15,7 +15,7 @@
 //!    * `RELEASE_TOKEN` is derived from the crate version, so a match also names
 //!      the exact release the copy was taken from.
 //!    Both are emitted into the binary, into the version resource, into the
-//!    marker written to patched files and into the NRPT rule display name - i.e.
+//!    marker written to patched files - i.e.
 //!    they can be recovered from a suspect binary, from a suspect source tree,
 //!    *and* from a machine that was patched by a suspect tool, without needing
 //!    access to that tool's sources at all.
@@ -31,10 +31,9 @@
 //! * `inexigible` - the `patch_binary.rs` rename target. Equal length to
 //!   `ineligible` so the PE layout survives; the specific misspelling is a free
 //!   choice out of a large space and has no reason to be reinvented.
-//! * `AG_UNLOCKER_NRPT_V2` - the NRPT rule `Comment` tag in `dns.rs`.
+//! * `AG_UNLOCKER_NRPT_V2` - the NRPT rule `Comment` tag of the retired Windows
+//!   DNS bypass; still recognised by its cleanup (`legacy_dns.rs`).
 //! * `// [AG_PROXY_HOOK]` / `/*[AG_PATCHED]*/` - legacy Electron hook fences.
-//! * The exact four-host NRPT list and its order, plus precedence `46` for
-//!   `::ffff:0:0/96`.
 //!
 //! Use `tools/canary_check.py` to scan anything for all of the above at once.
 

@@ -5,7 +5,6 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
-use crate::dns_forwarder;
 use crate::patch_binary::{self, RepatchOutcome};
 use crate::patch_ide;
 use crate::utils::mask_path;
@@ -16,7 +15,7 @@ use crate::utils::mask_path;
 // The auto-updater silently replaces language_server.exe (and, on the IDE,
 // main.js), which reverts the rename and the region gate comes back - the user
 // hits the error again and has to re-run the unlocker by hand. This watcher,
-// running inside the DNS relay (a byte copy of this build, so it already
+// running as a background service (a byte copy of this build, so it already
 // contains every patch routine), notices the replaced file and re-applies the
 // patch in the background.
 //
@@ -99,17 +98,10 @@ const MAX_LAUNCH_HOLDS: u32 = 3;
 #[cfg(target_os = "macos")]
 const APP_MGMT_RETRY: Duration = Duration::from_secs(5 * 60);
 
-/// Spawns the watcher. Returns immediately; the relay's own loop keeps the
-/// process alive. A panic here must not take the relay down (release builds
-/// abort on panic), so the loop below only ever touches fallible operations
-/// through `Option`/`Result` - never `unwrap` on external data.
-pub fn start() {
-    thread::spawn(run);
-}
-
-/// Runs the watcher on the current thread, forever. This is the standalone
-/// `--watchdog` task's entry point: it has no relay loop to keep it alive, so it
-/// *is* the loop. Same body as `start`'s thread, no network of any kind.
+/// Runs the watcher on the current thread, forever: the `--watchdog` service's
+/// entry point, no network of any kind. Release builds abort on panic, so the
+/// loop only ever touches fallible operations through `Option`/`Result` -
+/// never `unwrap` on external data.
 pub fn run_forever() {
     run();
 }
@@ -549,7 +541,7 @@ fn show(p: &Path) -> String {
 /// has somewhere to look. Truncated rather than rotated - nothing here is worth
 /// keeping across sessions.
 ///
-/// Stamped, like the relay's: an unstamped «patched» cannot be lined up against
+/// Stamped: an unstamped «patched» cannot be lined up against
 /// the moment a file changed, and that is the one question this log is read for.
 /// Never from a test - the file is the *installed* watchdog's, and the wiring
 /// tests below used to append their temp paths to it (G51's twin).
@@ -557,7 +549,7 @@ pub(crate) fn log(line: &str) {
     if cfg!(test) {
         return;
     }
-    let dir = dns_forwarder::log_dir();
+    let dir = crate::utils::data_dir();
     let path = dir.join("watchdog.log");
     fs::create_dir_all(&dir).ok();
     if fs::metadata(&path).map_or(false, |m| m.len() > LOG_LIMIT_BYTES) {

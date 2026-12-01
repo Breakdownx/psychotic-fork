@@ -1,7 +1,7 @@
 //! What the user switched on, remembered between runs.
 //!
-//! The old build had no such file: state lived only in the system (an NRPT rule
-//! either exists or does not) and the menu asked again every time. A switch UI
+//! The old build had no such file: state lived only in the system (a scheduled
+//! task either exists or does not) and the menu asked again every time. A switch UI
 //! needs both — the *system* answers "is it on right now", this answers "is it
 //! on because the user asked for it", which is what lets the app put a switch
 //! back where the user left it and re-apply after a reboot wiped something.
@@ -64,51 +64,10 @@ pub struct Settings {
     #[serde(skip)]
     pub has_retired_proxy_settings: bool,
 
-    /// Enables DNS forwarding on Windows.
-    pub dns: bool,
-
-    /// Providers the user turned off by name. A deny-list rather than an
-    /// allow-list on purpose: a provider added in a later release is then on by
-    /// default instead of silently missing from everyone's saved settings.
-    pub disabled_providers: Vec<String>,
-
-    /// The user's own DNS server(s) for the bypass: IPv4 addresses separated by
-    /// spaces, commas or semicolons. They join the pool as one more provider
-    /// («свой DNS»): raced with the others, every answer judged against the
-    /// reference resolver, so a server that does not substitute the gate hosts
-    /// costs nothing. Empty means the slot is unused.
-    #[serde(default)]
-    pub custom_dns: String,
-
-    /// Whether every enabled provider may answer, or only the first one.
-    ///
-    /// On (the default) is what the pool was built for: each query is raced and
-    /// the answer verified against a reference resolver, so a provider that
-    /// silently drops a name costs nothing. Off pins the layer to the first
-    /// enabled provider in pool order - for a user who wants exactly one service
-    /// seeing their lookups, at the price of having no fallback when it stops
-    /// substituting.
-    pub rotate_providers: bool,
-
-    /// The user's own order for the DNS pool, by name.
-    ///
-    /// Empty means the compiled order, which is ordered by measured substitution.
-    /// It matters most with rotation off, where the *first* enabled provider is
-    /// the only one asked - so being able to say which one that is is the point.
-    /// Names not listed here keep their compiled position after the listed ones,
-    /// so a provider added in a later release is never silently dropped.
-    pub provider_order: Vec<String>,
-
-    /// Unused since D25 (`2.14.0_1`): the rules are installed whatever the
-    /// tunnel does, and the relay decides at runtime what they answer. Kept so
-    /// a file written by an older build still loads, and an older build reading
-    /// a newer file still finds its field.
-    pub vpn_detect: bool,
-
-    /// No longer a switch: the certificate of a substituted address is always
-    /// verified, and an address that passed is trusted for a day (`resolvers.rs`,
-    /// `TLS_VERIFIED_FOR`). Stays in the file so an older build still finds it.
-    pub verify_tls: bool,
+    // The Windows DNS bypass is gone, and with it its fields (`dns`,
+    // `disabled_providers`, `custom_dns`, `rotate_providers`, `provider_order`,
+    // `vpn_detect`, `verify_tls`). A file an older build wrote still loads:
+    // unknown fields are ignored, and the next save drops them.
 
     /// Installs the user pointed at by hand, on top of the ones found by the
     /// scan (the pencil next to each path).
@@ -127,13 +86,6 @@ impl Default for Settings {
             patch_declined: false,
             decline_unrecorded: false,
             has_retired_proxy_settings: false,
-            dns: true,
-            disabled_providers: Vec::new(),
-            custom_dns: String::new(),
-            rotate_providers: true,
-            provider_order: Vec::new(),
-            vpn_detect: true,
-            verify_tls: true,
             manual_paths: Vec::new(),
             theme: ThemeMode::System,
         }
@@ -174,12 +126,10 @@ impl Settings {
             Err(_) => false,
         };
         if written {
-            // The writer must see its own write immediately. Without this the
-            // window saves a new provider order and then reads the list back
-            // through a cache that is up to a TTL old, so the change appears not
-            // to have happened at all - for twenty seconds. Other processes
-            // still pick it up on their own TTL, which is the point of the
-            // cache; this only shortcuts the process that made the change.
+            // The writer must see its own write immediately, not through a
+            // cache up to a TTL old. Other processes still pick it up on their
+            // own TTL, which is the point of the cache; this only shortcuts the
+            // process that made the change.
             if let Ok(mut guard) = CACHE.lock() {
                 *guard = Some((self.clone(), Instant::now()));
             }
@@ -191,21 +141,6 @@ impl Settings {
     /// the patch never switched off by hand since.
     pub fn auto_patch_wanted(&self) -> bool {
         self.auto_patch && !self.patch_declined
-    }
-
-    pub fn provider_enabled(&self, name: &str) -> bool {
-        !self
-            .disabled_providers
-            .iter()
-            .any(|d| d.eq_ignore_ascii_case(name))
-    }
-
-    pub fn set_provider_enabled(&mut self, name: &str, on: bool) {
-        self.disabled_providers
-            .retain(|d| !d.eq_ignore_ascii_case(name));
-        if !on {
-            self.disabled_providers.push(name.to_string());
-        }
     }
 }
 
@@ -257,7 +192,7 @@ fn parse(text: &str) -> Option<Settings> {
 }
 
 /// A temp beside the file, then a rename over it: a reader in another process -
-/// the relay re-reads this every 20 s - sees the old file or the new one, never
+/// the watchdog re-reads it on every poll - sees the old file or the new one, never
 /// the empty one `fs::write` leaves between truncating and writing. Per process,
 /// so two savers never share a temp.
 pub(crate) fn write_replacing(path: &Path, text: &str) -> std::io::Result<()> {
@@ -285,29 +220,26 @@ pub(crate) fn write_replacing(path: &Path, text: &str) -> std::io::Result<()> {
 }
 
 fn path() -> Option<PathBuf> {
-    let dir = crate::dns_forwarder::log_dir();
+    let dir = crate::utils::data_dir();
     if dir.as_os_str().is_empty() {
         return None;
     }
     Some(dir.join(FILE_NAME))
 }
 
-/// The settings as a *serving* process must read them.
-///
-/// The DNS relay caches settings briefly between queries.
+/// The settings as the background watchdog must read them: fresh enough to hear
+/// a switch flipped in the window within seconds, without re-reading the file
+/// on every poll.
 ///
 /// Holds only its own lock and calls into nothing else, so it cannot take part
 /// in the cross-module reentrancy I50 forbids.
 static CACHE: Mutex<Option<(Settings, Instant)>> = Mutex::new(None);
 
 fn cached() -> Settings {
-    // Tests get the defaults, never the machine's file.
-    //
-    // Resolvers ask this question deep inside the pool, so without
-    // this the pool's own unit tests would depend on whatever the person running
-    // them last switched in the window — and the failure looks like a bug in the
-    // pool rather than in the harness. Behaviour with real settings is covered
-    // where it belongs, by tests that build a `Settings` and pass it in.
+    // Tests get the defaults, never the machine's file: a unit test must not
+    // depend on whatever the person running it last switched in the window.
+    // Behaviour with real settings is covered by tests that build a `Settings`
+    // and pass it in.
     #[cfg(test)]
     return Settings::default();
 
@@ -320,8 +252,7 @@ fn cached() -> Settings {
 #[cfg(not(test))]
 fn cached_from_disk() -> Settings {
     // Short on purpose: a switch flipped in the window has to reach the running
-    // relay within a couple of seconds, not half a minute. One small file read
-    // per TTL is nothing next to the DNS queries it sits behind.
+    // watchdog within a couple of seconds, not half a minute.
     const TTL: Duration = Duration::from_secs(2);
 
     if let Ok(guard) = CACHE.lock() {
@@ -337,8 +268,8 @@ fn cached_from_disk() -> Settings {
         // Damaged, or held by something mid-write. Keep serving what was last
         // read - or, with nothing read yet, the defaults minus the one that
         // acts on the user's files - for another TTL. Caching this too matters:
-        // the relay asks on every query, and a file that stays broken would
-        // otherwise be re-read and re-parsed on each one.
+        // a file that stays broken would otherwise be re-read and re-parsed on
+        // every poll.
         Read::Broken => CACHE
             .lock()
             .ok()
@@ -346,52 +277,10 @@ fn cached_from_disk() -> Settings {
             .unwrap_or_else(Settings::unreadable),
     };
     if let Ok(mut guard) = CACHE.lock() {
-        let changed = guard.as_ref().is_some_and(|(old, _)| {
-            old.disabled_providers != fresh.disabled_providers
-                || old.provider_order != fresh.provider_order
-                || old.custom_dns != fresh.custom_dns
-                || old.rotate_providers != fresh.rotate_providers
-        });
-        if changed {
-            EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        }
         *guard = Some((fresh.clone(), Instant::now()));
     }
     fresh
 }
-
-/// Bumped whenever a re-read finds the DNS pool's settings changed (a provider
-/// switched, reordered, the user's server edited, rotation flipped). The pool
-/// keeps a decision for minutes and a vetted answer for seconds; both were made
-/// under the old settings, so they compare this and start over when it moved.
-static EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-pub fn pool_epoch() -> u64 {
-    EPOCH.load(std::sync::atomic::Ordering::Relaxed)
-}
-
-pub fn custom_dns_cached() -> String {
-    cached().custom_dns
-}
-
-pub fn disabled_providers_cached() -> Vec<String> {
-    cached().disabled_providers
-}
-
-/// The user's provider order, for the resolver pool to lay itself out by.
-pub fn provider_order_cached() -> Vec<String> {
-    cached().provider_order
-}
-
-/// Whether the pool may rotate, or only its first enabled member answers.
-pub fn rotation_enabled() -> bool {
-    cached().rotate_providers
-}
-
-/// Whether a VPN carrying Antigravity makes the DNS layer stand down.
-///
-/// Read from `dns.rs`, which runs in the window *and* in the relay, so it goes
-/// through the cache like every other cross-process setting.
 
 /// Whether the watchdog may patch what it finds: auto-patch on, and the patch
 /// not switched off by hand (D27).
@@ -420,8 +309,7 @@ mod tests {
         // Nothing has been written in a test process, so this exercises the
         // "first run" path that every new user takes.
         let s = Settings::default();
-        assert!(s.dns && s.auto_patch);
-        assert!(s.rotate_providers, "the pool races by default");
+        assert!(s.auto_patch);
         assert!(
             !s.client_patch,
             "nothing is patched until something patches it"
@@ -433,7 +321,7 @@ mod tests {
     }
 
     #[test]
-    fn retired_proxy_options_are_ignored_without_resetting_the_patch_or_dns() {
+    fn retired_proxy_options_are_ignored_without_resetting_the_patch() {
         let s = parse(r#"{
             "group_key":"legacy", "group_key_at":42, "group_proxy":true,
             "own_proxy":"http://127.0.0.1:8080", "own_proxy_at":43, "own_proxy_enabled":true,
@@ -442,7 +330,6 @@ mod tests {
         }"#).expect("old settings still load");
         assert!(s.has_retired_proxy_settings);
         assert!(s.client_patch && s.auto_patch_wanted());
-        assert!(!s.dns);
         assert_eq!(s.theme, ThemeMode::Dark);
         let saved = serde_json::to_value(&s).expect("serializes");
         assert!(!parse(&saved.to_string()).unwrap().has_retired_proxy_settings);
@@ -471,8 +358,8 @@ mod tests {
     /// A hand-edited file with a byte-order mark keeps its contents.
     #[test]
     fn a_byte_order_mark_does_not_reset_the_file() {
-        let s = parse("\u{feff}{\"dns\": false, \"patch_declined\": true}").expect("parses");
-        assert!(!s.dns);
+        let s = parse("\u{feff}{\"auto_patch\": false, \"patch_declined\": true}").expect("parses");
+        assert!(!s.auto_patch);
         assert!(s.patch_declined);
     }
 
@@ -518,39 +405,44 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("settings.json");
         std::fs::write(&file, "old").unwrap();
-        write_replacing(&file, "{\"dns\": false}").unwrap();
-        assert_eq!(std::fs::read_to_string(&file).unwrap(), "{\"dns\": false}");
+        write_replacing(&file, "{\"auto_patch\": false}").unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "{\"auto_patch\": false}");
         let leftovers = std::fs::read_dir(&dir).unwrap().count();
         assert_eq!(leftovers, 1, "only the file itself");
         std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
-    fn a_provider_is_on_until_it_is_explicitly_turned_off() {
-        let mut s = Settings::default();
-        assert!(s.provider_enabled("dns-ai"));
-        s.set_provider_enabled("dns-ai", false);
-        assert!(
-            !s.provider_enabled("DNS-AI"),
-            "the name match is case-blind"
-        );
-        assert_eq!(s.disabled_providers.len(), 1);
-        // Turning it off twice must not leave two entries behind.
-        s.set_provider_enabled("dns-ai", false);
-        assert_eq!(s.disabled_providers.len(), 1);
-        s.set_provider_enabled("dns-ai", true);
-        assert!(s.disabled_providers.is_empty());
-    }
-
-    #[test]
     fn an_unknown_field_in_the_file_does_not_throw_the_whole_thing_away() {
         // A settings file written by a newer build must still load in an older
         // one - otherwise a downgrade silently resets every switch.
-        let json = r#"{"dns": false, "something_from_the_future": 7}"#;
+        let json = r#"{"client_patch": true, "something_from_the_future": 7}"#;
         let s: Settings = serde_json::from_str(json).expect("unknown fields are ignored");
-        assert!(!s.dns);
+        assert!(s.client_patch);
         assert!(s.auto_patch, "fields left out keep their default");
         assert_eq!(s.theme, ThemeMode::System);
+    }
+
+    /// A file from a build with the Windows DNS bypass loads, keeps every
+    /// switch that still exists, and loses the bypass fields on the next save.
+    #[test]
+    fn the_retired_dns_fields_load_and_are_not_saved_again() {
+        let s = parse(r#"{
+            "client_patch": true, "auto_patch": false, "patch_declined": false,
+            "dns": true, "disabled_providers": ["dns-ai.ru"], "custom_dns": "192.0.2.53",
+            "rotate_providers": true, "provider_order": [], "vpn_detect": true,
+            "verify_tls": true, "manual_paths": [], "theme": "light"
+        }"#)
+        .expect("a file from the DNS builds still loads");
+        assert!(s.client_patch && !s.auto_patch);
+        assert_eq!(s.theme, ThemeMode::Light);
+        let saved = serde_json::to_value(&s).expect("serializes");
+        for field in [
+            "dns", "disabled_providers", "custom_dns", "rotate_providers",
+            "provider_order", "vpn_detect", "verify_tls",
+        ] {
+            assert!(saved.get(field).is_none(), "retired {field} was saved");
+        }
     }
 
     #[test]

@@ -31,7 +31,7 @@ pub struct Notice {
 }
 
 fn path() -> Option<PathBuf> {
-    let dir = crate::dns_forwarder::log_dir();
+    let dir = crate::utils::data_dir();
     if dir.as_os_str().is_empty() {
         return None;
     }

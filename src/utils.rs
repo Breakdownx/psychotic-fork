@@ -4,12 +4,48 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
+/// The per-user folder for settings, logs and snapshots. Under the user
+/// profile on Windows; the XDG data directory elsewhere.
+#[cfg(target_os = "windows")]
+pub fn data_dir() -> PathBuf {
+    PathBuf::from(env::var("LOCALAPPDATA").unwrap_or_default()).join("AGUnlocker")
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn data_dir() -> PathBuf {
+    let base = env::var("XDG_DATA_HOME")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            let home = env::var("HOME").unwrap_or_default();
+            format!("{}/.local/share", home)
+        });
+    PathBuf::from(base).join("agunlocker")
+}
+
+/// Closes the console Windows hands a console subsystem process. Without this
+/// the background watchdog's scheduled task leaves an empty black window on
+/// screen for as long as it runs. Everything it has to say goes to its log.
+#[cfg(target_os = "windows")]
+pub fn detach_console() {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn FreeConsole() -> i32;
+    }
+    unsafe {
+        FreeConsole();
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn detach_console() {}
+
 /// Suppresses the console Windows would otherwise create for a console
 /// subsystem child.
 ///
-/// This matters because the DNS relay calls `FreeConsole()` and so has no
-/// console of its own: every helper it spawns gets a brand new one, which is a
-/// black window flashing on the user's screen (measured - the `conhost.exe`
+/// This matters because the background watchdog calls `FreeConsole()` and so
+/// has no console of its own: every helper it spawns gets a brand new one, which
+/// is a black window flashing on the user's screen (measured - the `conhost.exe`
 /// count goes up by one per spawn). Output is read through pipes, so nothing
 /// needs a window. Not applied to the `color` call in `console_style`, which
 /// deliberately acts on the console it is attached to.
@@ -768,7 +804,7 @@ mod tests {
                 .unwrap_or_else(|_| "spawn failed".to_string())
         };
 
-        crate::dns_forwarder::detach_console();
+        detach_console();
 
         let bare = ask(false);
         let flagged = ask(true);

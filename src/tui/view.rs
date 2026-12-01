@@ -11,7 +11,7 @@ use ratatui::Frame;
 use super::status::{self, Action, Tone};
 use super::{report, App, Input, Row};
 use crate::journal::format_line;
-use crate::ops::{Cap, Level, State};
+use crate::ops::{Level, State};
 use crate::update;
 
 /// Below this the layout cannot hold the card, the list and the journal.
@@ -42,7 +42,6 @@ impl App {
         match row {
             Row::Action(a) => format!("Enter — {}.", a.label()),
             Row::Cap(cap) => status::switch_text(cap).1.to_string(),
-            Row::Bypass => status::BYPASS_TEXT.1.to_string(),
             Row::Install(i) => {
                 let manual = self
                     .status
@@ -58,14 +57,6 @@ impl App {
                     s.push_str(&format!(". {full}"));
                 }
                 s
-            }
-            Row::Advanced => "Детали обхода: DNS-серверы и ротация.".into(),
-            Row::Provider(_) => {
-                "Пробел — включить или выключить сервер, +/- — выше или ниже в списке.".into()
-            }
-            Row::CustomDnsText => {
-                "Enter — задать свой DNS: IPv4, https://… (DoH) или tls://… (DoT) через пробел."
-                    .into()
             }
             Row::Report => {
                 "Всё, что нужно, чтобы понять, почему Antigravity отвечает или нет — одним текстом."
@@ -90,17 +81,7 @@ impl App {
                     .as_ref()
                     .map(|s| s.get(cap).clone())
                     .unwrap_or(State::Off);
-                let indent = if matches!(cap, Cap::ClientPatch | Cap::Watchdog) {
-                    ""
-                } else {
-                    "  "
-                };
-                switch_line(indent, status::switch_text(cap).0, &state, busy, width)
-            }
-            Row::Bypass => {
-                let on = self.status.as_ref().is_some_and(|s| s.bypass_on());
-                let state = if on { State::On } else { State::Off };
-                switch_line("", status::BYPASS_TEXT.0, &state, busy, width)
+                switch_line("", status::switch_text(cap).0, &state, busy, width)
             }
             Row::Install(i) => {
                 let Some(r) = self.status.as_ref().and_then(|s| s.installs.get(i)) else {
@@ -134,33 +115,6 @@ impl App {
                     Span::raw(format!("{}  ", r.label)),
                     Span::styled(what, Style::new().fg(palette::MUTED)),
                     Span::styled(tail, Style::new().fg(color)),
-                ]))
-            }
-            Row::Advanced => ListItem::new(Line::styled(
-                format!(
-                    "{} Настройки для опытных",
-                    if self.advanced { "▾" } else { "▸" }
-                ),
-                Style::new().fg(palette::VIOLET),
-            )),
-            Row::Provider(i) => {
-                let Some(p) = self.status.as_ref().and_then(|s| s.providers.get(i)) else {
-                    return ListItem::new("");
-                };
-                let state = if p.enabled { State::On } else { State::Off };
-                let name = format!("{}. {}", i + 1, status::provider_name(&p.name));
-                switch_line("      ", &name, &state, busy, width)
-            }
-            Row::CustomDnsText => {
-                let text = self.custom_dns_text();
-                let shown = if text.is_empty() {
-                    "не задан".to_string()
-                } else {
-                    text
-                };
-                ListItem::new(Line::from(vec![
-                    Span::raw("      Свой DNS: "),
-                    Span::styled(shown, Style::new().fg(palette::MUTED)),
                 ]))
             }
             Row::Report => ListItem::new(Line::from(vec![
@@ -227,17 +181,11 @@ impl App {
             None => 3,
         }
         .min(area.height / 3);
-        let vpn_h = if facts.as_ref().is_some_and(|f| f.relay_uses_vpn) {
-            wrapped_height(status::VPN_TRAFFIC_NOTICE, area.width)
-        } else {
-            0
-        };
         let log_h = if area.height >= 32 { 9 } else { 6 };
-        let log_h = log_h.min(area.height.saturating_sub(8 + card_h + vpn_h));
-        let [top, card, vpn, list, hint, journal, keys] = Layout::vertical([
+        let log_h = log_h.min(area.height.saturating_sub(8 + card_h));
+        let [top, card, list, hint, journal, keys] = Layout::vertical([
             Constraint::Length(1),
             Constraint::Length(card_h),
-            Constraint::Length(vpn_h),
             Constraint::Min(4),
             Constraint::Length(2),
             Constraint::Length(log_h),
@@ -250,14 +198,6 @@ impl App {
             top,
         );
         self.draw_card(f, card, headline.as_ref());
-        if vpn_h != 0 {
-            f.render_widget(
-                Paragraph::new(status::VPN_TRAFFIC_NOTICE)
-                    .style(Style::new().fg(palette::WARN))
-                    .wrap(Wrap { trim: true }),
-                vpn,
-            );
-        }
 
         let rows = self.rows();
         let (at, _) = self.cursor(&rows);
@@ -379,7 +319,6 @@ impl App {
         }
         let offered = match self.facts().and_then(|f| status::headline(&f).action) {
             Some(Action::EnableAll) => " · a — включить всё",
-            Some(Action::Repair) => " · r — починить",
             Some(Action::Verify) => " · v — пройти верификацию",
             _ => "",
         };
@@ -402,12 +341,6 @@ impl App {
                 "Папка установки Antigravity, IDE или CLI. Можно указать вложенную — корень будет найден сам.",
                 text,
                 error.as_deref(),
-            ),
-            Some(Input::CustomDns { text }) => (
-                " Свой DNS ",
-                "IPv4-адреса DNS-серверов через пробел. Сервер участвует в пуле наравне с остальными, ответ сверяется с эталонным. Пустая строка — убрать.",
-                text,
-                None,
             ),
             None => return,
         };

@@ -119,7 +119,7 @@ pub(super) fn deactivation_button(ui: &mut egui::Ui, enabled: bool) -> egui::Res
         .frame_when_inactive(false)
         .min_size(egui::vec2(0.0, 32.0)),
     )
-    .on_hover_text("Снять патчи, выключить обход ошибки 400 и удалить фоновые службы")
+    .on_hover_text("Снять патчи и удалить фоновые службы")
 }
 
 pub(super) fn deactivation_dialog(app: &mut App, ctx: &egui::Context) {
@@ -129,7 +129,7 @@ pub(super) fn deactivation_dialog(app: &mut App, ctx: &egui::Context) {
     let dialog = egui::Modal::new(egui::Id::new("confirm-deactivation")).show(ctx, |ui| {
         ui.set_max_width(420.0);
         section_title(ui, "Полная деактивация");
-        ui.label("Antigravity будет закрыт. Патчи будут сняты, обход выключен, фоновые службы и данные анлокера удалены.");
+        ui.label("Antigravity будет закрыт. Патчи будут сняты, фоновые службы и данные анлокера удалены.");
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let confirm = widgets::command(ui, widgets::POWER, "Деактивировать", false, !app.is_busy()).clicked();
             let cancel = ui.button("Отмена").clicked();

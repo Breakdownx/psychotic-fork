@@ -3,8 +3,8 @@
 // the background modes attach to the parent console instead - see attach_console.
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 // Every target is linted. Code only one platform calls carries its own
-// `cfg_attr(..., allow(dead_code))` (or the module does, for the Windows-only
-// DNS layer), so a symbol that is dead everywhere still shows up.
+// `cfg_attr(..., allow(dead_code))`, so a symbol that is dead everywhere still
+// shows up.
 
 use std::env;
 
@@ -12,29 +12,24 @@ mod asar;
 mod background;
 mod canary;
 mod client_check;
-mod dns;
 mod deactivate;
 mod sidecar;
-mod dns_client;
-mod dns_forwarder;
-mod doh;
-mod dot;
+#[cfg(windows)]
 mod egress;
 mod elevate;
 mod endpoint;
 mod gate;
 mod gui;
-mod hosts_pin;
 mod installs;
 mod instances;
 mod journal;
 #[cfg(windows)]
 mod launch_guard;
+mod legacy_dns;
 mod legacy_proxy;
 mod ls_log;
 #[cfg(target_os = "macos")]
 mod macos;
-mod net;
 #[cfg(not(target_os = "windows"))]
 mod netif;
 mod notices;
@@ -42,11 +37,8 @@ mod ops;
 mod patch_binary;
 mod patch_ide;
 mod patch_install;
-mod portcheck;
-mod resolvers;
 mod route_check;
 mod settings;
-mod stale_env;
 mod status;
 mod tui;
 mod update;
@@ -56,7 +48,7 @@ mod watchdog;
 fn main() {
     if env::args().skip(1).any(|a| {
         matches!(a.as_str(), "--proxy" | "--proxy-service" | "--dns-service")
-            || (!cfg!(windows) && a == background::FORWARDER_FLAG)
+            || (!cfg!(windows) && a == legacy_dns::RELAY_FLAG)
     }) {
         utils::attach_parent_console();
         eprintln!("Режим службы недоступен в этой сборке.");
@@ -76,18 +68,12 @@ fn main() {
         utils::attach_parent_console();
     }
 
-    if env::args().any(|a| a == background::FORWARDER_FLAG) {
-        dns_forwarder::detach_console();
-        watchdog::start();
-        if let Err(e) = dns_forwarder::run() {
-            dns_forwarder::log_fatal(&e);
-            std::process::exit(1);
-        }
-        return;
-    }
-
-    if env::args().any(|a| a == background::WATCHDOG_FLAG) {
-        dns_forwarder::detach_console();
+    // The DNS relay is gone. A logon task an older build registered for it may
+    // still start this exe with its flag until the window cleans it up
+    // (`legacy_dns`); it then runs the watchdog the relay used to carry, so
+    // auto-patch keeps working in between.
+    if env::args().any(|a| a == background::WATCHDOG_FLAG || a == legacy_dns::RELAY_FLAG) {
+        utils::detach_console();
         watchdog::run_forever();
         return;
     }

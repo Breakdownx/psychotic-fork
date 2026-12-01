@@ -10,7 +10,7 @@ pub const DEFAULT_PORT: u16 = 53129;
 
 /// Last recorded port, used only to recognize old environment values on removal.
 pub fn port() -> u16 {
-    fs::read_to_string(crate::dns_forwarder::log_dir().join("proxy_port"))
+    fs::read_to_string(crate::utils::data_dir().join("proxy_port"))
         .ok()
         .and_then(|s| s.trim().parse::<u16>().ok())
         .filter(|p| *p != 0)
@@ -57,17 +57,11 @@ pub fn untrust_ca() {
 
 /// Takes the legacy CA out (`endpoint::clear_node_ca`, then the root store),
 /// without a word of output. Returns whether anything was actually taken out.
-///
-/// Both guards are load-bearing and neither is cosmetic (I39): nothing to remove
-/// is the common case, and pulling the root from under a relay that is still an
-/// older build makes every gate request die as `BadCertificate`.
+/// Nothing to remove is the common case.
 #[cfg(target_os = "windows")]
 pub fn remove_legacy_ca_quiet() -> bool {
     let cert = ca_cert_path();
     if !cert.exists() {
-        return false;
-    }
-    if crate::background::relay_is_outdated() {
         return false;
     }
     crate::endpoint::clear_node_ca(&cert.to_string_lossy()).ok();
