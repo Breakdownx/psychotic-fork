@@ -118,6 +118,17 @@ cargo build --release --locked --bin ag_unlocker --target x86_64-pc-windows-msvc
 
 Готовый файл появится в `target\x86_64-pc-windows-msvc\release\ag_unlocker.exe`.
 
+С Mac exe собирается через [cargo-xwin](https://github.com/rust-cross/cargo-xwin). Нужен LLVM из Homebrew: из него берутся `clang-cl` для `ring` и `llvm-rc` для иконки и сведений о версии. При первом запуске cargo-xwin скачивает MSVC CRT и Windows SDK от Microsoft и принимает их лицензию.
+
+```sh
+brew install llvm
+cargo install cargo-xwin
+rustup target add x86_64-pc-windows-msvc
+PATH="/opt/homebrew/opt/llvm/bin:$PATH" cargo xwin build --release --locked --bin ag_unlocker --target x86_64-pc-windows-msvc
+```
+
+`build.rs` находит `llvm-rc` в `PATH` или в переменной `LLVM_RC`. Предупреждения линковщика о недоступных `.pdb` из `libcmt.lib` на работу exe не влияют. Тесты под Windows такая сборка не запускает, их прогоняет [workflow Windows](../.github/workflows/windows.yml).
+
 Не задавайте `RUSTFLAGS` для этой сборки. Переменная заменяет флаги таргета из [`.cargo/config.toml`](../.cargo/config.toml), и EXE теряет статически слинкованный CRT. На чистой Windows 10 такой файл не запускается с ошибкой «VCRUNTIME140.dll не найден». Если `RUSTFLAGS` всё же нужна, добавьте в неё `-C target-feature=+crt-static`.
 
 ### GitHub Actions

@@ -95,6 +95,63 @@ fn main() {
         // Cargo.toml's version, the one the binary reports.
         res.set("FileVersion", &version);
         res.set("ProductVersion", &version);
+        if let Some(toolkit) = cross_rc_toolkit() {
+            res.set_toolkit_path(&toolkit);
+        }
         res.compile().unwrap();
     }
+}
+
+/// Building the Windows exe on macOS or Linux (`cargo xwin build --target
+/// x86_64-pc-windows-msvc`): there is no `rc.exe`, but LLVM's `llvm-rc` takes
+/// the same arguments, and winres looks for `<toolkit>/rc.exe` before anything
+/// else. So a folder holding an `rc.exe` wrapper around it is handed over as
+/// the toolkit. `LLVM_RC` names the tool, otherwise it is looked up on `PATH`
+/// (Homebrew: `/opt/homebrew/opt/llvm/bin`). `None` on a Windows host and for
+/// the GNU target, which winres handles itself.
+fn cross_rc_toolkit() -> Option<String> {
+    let host_is_windows = env::var("HOST").is_ok_and(|h| h.contains("windows"));
+    if host_is_windows || env::var("CARGO_CFG_TARGET_ENV").ok().as_deref() != Some("msvc") {
+        return None;
+    }
+    println!("cargo:rerun-if-env-changed=LLVM_RC");
+    let llvm_rc = env::var_os("LLVM_RC")
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            env::split_paths(&env::var_os("PATH")?)
+                .map(|dir| dir.join("llvm-rc"))
+                .find(|p| p.is_file())
+        })
+        .expect("llvm-rc not found: put LLVM's bin on PATH or set LLVM_RC (brew install llvm)");
+    let dir = Path::new(&env::var("OUT_DIR").expect("OUT_DIR unset")).join("rc-toolkit");
+    fs::create_dir_all(&dir).expect("failed to create rc-toolkit");
+    let wrapper = dir.join("rc.exe");
+    // winres passes rc.exe's own syntax: `/I<dir> /fo<out> <abs input>`. On a
+    // Unix host llvm-rc reads a leading `/` as the start of a path, so the
+    // switches are rewritten to `-I`/`-fo`, and the input is passed by name
+    // from its own folder (an absolute `/Users/...` would parse as `/U`).
+    let script = format!(
+        "#!/bin/sh\n\
+         for a do\n\
+           shift\n\
+           case \"$a\" in\n\
+             /I*) set -- \"$@\" -I \"${{a#/I}}\" ;;\n\
+             /fo*) set -- \"$@\" -fo \"${{a#/fo}}\" ;;\n\
+             *) cd \"$(dirname \"$a\")\" && set -- \"$@\" \"$(basename \"$a\")\" ;;\n\
+           esac\n\
+         done\n\
+         exec '{}' \"$@\"\n",
+        llvm_rc.display()
+    );
+    // An earlier build may have left a link here; writing through it would
+    // land in llvm-rc itself.
+    let _ = fs::remove_file(&wrapper);
+    fs::write(&wrapper, script).expect("failed to write the rc.exe wrapper");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755))
+            .expect("failed to make the rc.exe wrapper executable");
+    }
+    Some(dir.to_string_lossy().into_owned())
 }

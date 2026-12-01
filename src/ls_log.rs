@@ -39,6 +39,19 @@ const REGION_400: &str = "user location is not supported";
 /// refusal: the same word is repeated in the `API Error:` line after it.
 const REGION_403: &str = "\"reason\": \"unsupported_location\"";
 
+/// The same refusal on the client's background calls: the projects and
+/// summaries polls answer `PERMISSION_DENIED (code 403): Your location is not
+/// eligible for this service at this time`, and the voice backend logs `AICode
+/// rejected request with LOCATION_NOT_ELIGIBLE` - both seen 2026-12-01 beside
+/// the 400 on a KZ exit, both gone on a UK one. They arrive before the user
+/// sends anything, so they show the refusal before the first refused turn.
+const REGION_POLL: &str = "your location is not eligible";
+const REGION_AICODE: &str = "location_not_eligible";
+/// Sign-in on a blocked exit: `Account ineligible: Your current account is not
+/// eligible for Antigravity, because it is not currently available in your
+/// location.` (seen 2026-11-19).
+const REGION_SIGNIN: &str = "not currently available in your location";
+
 /// A model answer, as the language server logs it: the generation call and the
 /// id of the response it got back, on one line. Both halves: `loadCodeAssist`
 /// and `fetchAvailableModels` are logged the same way on a refused session too,
@@ -87,7 +100,7 @@ fn contains_ci(hay: &[u8], needle: &[u8]) -> bool {
 /// because the log is a stream of glog lines that a partial last line may cut
 /// anywhere, and a UTF-8 boundary is not something worth failing on.
 fn count_refusals(buf: &[u8]) -> usize {
-    [REGION_400, REGION_403]
+    [REGION_400, REGION_403, REGION_POLL, REGION_AICODE, REGION_SIGNIN]
         .iter()
         .map(|n| count_needle(buf, n.as_bytes()))
         .sum()
@@ -303,6 +316,113 @@ pub struct History {
     /// `horizon`: the newest and how many. The report's 12 h line; `overloaded`
     /// is the ten-minute one the card is drawn from.
     pub server_errors: Option<Sighting>,
+    /// What the API answered in the refusals inside `recent`: each distinct
+    /// answer once, with its newest age, newest first.
+    pub refusal_answers: Vec<(Duration, Refusal)>,
+}
+
+/// What Google's API answered in one refusal, read off the client's log line:
+/// which call it was, and the code, status, message and - when Google says
+/// so - the country it detected. Whatever a line does not carry stays `None`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refusal {
+    pub call: &'static str,
+    pub code: Option<u16>,
+    pub status: Option<String>,
+    pub message: Option<String>,
+    pub detected: Option<String>,
+}
+
+/// How many distinct answers a window keeps: a blocked client answers the
+/// same few things over and over, and five covers every call it makes.
+const MAX_ANSWERS: usize = 5;
+
+impl Refusal {
+    /// `Запрос модели: 400 FAILED_PRECONDITION — «User location is not
+    /// supported for the API use»`, plus the detected country when given.
+    pub fn text(&self) -> String {
+        let head: Vec<String> = self
+            .code
+            .map(|c| c.to_string())
+            .into_iter()
+            .chain(self.status.clone())
+            .collect();
+        let mut out = format!("{}:", self.call);
+        if !head.is_empty() {
+            out.push_str(&format!(" {}", head.join(" ")));
+        }
+        if let Some(message) = &self.message {
+            let sep = if head.is_empty() { "" } else { " —" };
+            out.push_str(&format!("{sep} «{message}»"));
+        }
+        if let Some(country) = &self.detected {
+            out.push_str(&format!(
+                ", Google определил регион: {}",
+                crate::route_check::country_text(country)
+            ));
+        }
+        out
+    }
+}
+
+/// Reads a refusal line. Tolerant on purpose: the same refusal is logged as
+/// a Go error chain (`HTTP 400): … FAILED_PRECONDITION (code 400): …`), as a
+/// status line (`PERMISSION_DENIED (code 403): …`), as an escaped JSON body
+/// (`\"code\": 403, \"message\": \"…\"`) and as a bare enum, and Google
+/// rewords them between builds.
+pub fn describe_refusal(line: &str) -> Refusal {
+    use regex::Regex;
+    use std::sync::OnceLock;
+    static RE: OnceLock<[Regex; 4]> = OnceLock::new();
+    let [code_re, status_re, message_re, detected_re] = RE.get_or_init(|| {
+        [
+            Regex::new(r#"(?i)\(code (\d{3})\)|HTTP (\d{3})|\\?"code\\?":\s*(\d{3})|"(\d{3}) [A-Za-z ]+""#)
+                .unwrap(),
+            Regex::new(r"\b(FAILED_PRECONDITION|PERMISSION_DENIED|LOCATION_NOT_ELIGIBLE|UNSUPPORTED_LOCATION)\b")
+                .unwrap(),
+            Regex::new(
+                r"(?i)(user location is not supported for the api use|your location is not eligible for this service at this time|[^.:\x22]*not currently available in your location)",
+            )
+            .unwrap(),
+            Regex::new(r"Detected location: ([A-Z]{2})\b").unwrap(),
+        ]
+    });
+    let lower = line.to_ascii_lowercase();
+    let call = if lower.contains("generat") || lower.contains(ANSWER_CALL) {
+        "Запрос модели"
+    } else if lower.contains("aicode") || lower.contains("ai code") {
+        "Голосовой сервис (AICode)"
+    } else if lower.contains("poll") {
+        "Фоновый опрос"
+    } else if lower.contains("ineligible") || lower.contains("onboard") || lower.contains(REGION_403) {
+        "Вход в аккаунт"
+    } else {
+        "Запрос"
+    };
+    let code = code_re.captures(line).and_then(|c| {
+        (1..=4)
+            .find_map(|i| c.get(i))
+            .and_then(|m| m.as_str().parse().ok())
+    });
+    let status = status_re
+        .captures(line)
+        .map(|c| c[1].to_string())
+        .or_else(|| lower.contains(REGION_403).then(|| "UNSUPPORTED_LOCATION".to_string()));
+    let message = message_re.captures(line).map(|c| {
+        let m = c[1].trim();
+        let mut m = m.to_string();
+        if let Some(first) = m.get(..1) {
+            m.replace_range(..1, &first.to_ascii_uppercase());
+        }
+        m
+    });
+    Refusal {
+        call,
+        code,
+        status,
+        message,
+        detected: detected_re.captures(line).map(|c| c[1].to_string()),
+    }
 }
 
 /// The newest 503 "no capacity" a client log carries, and for which model.
@@ -398,12 +518,19 @@ pub fn history(paths: &[PathBuf], recent: Duration, horizon: Duration) -> Histor
                 bump(&mut out.refused, ago, refusals);
                 if ago <= recent {
                     bump(&mut out.refused_recent, ago, refusals);
+                    let r = describe_refusal(line);
+                    match out.refusal_answers.iter_mut().find(|(_, a)| *a == r) {
+                        Some((seen, _)) => *seen = (*seen).min(ago),
+                        None => out.refusal_answers.push((ago, r)),
+                    }
                 }
             }
             if answered {
                 bump(&mut out.answered, ago, 1);
             }
         }
+        out.refusal_answers.sort_by_key(|(ago, _)| *ago);
+        out.refusal_answers.truncate(MAX_ANSWERS);
         if let Some(v) = newest_verification(&text, now, horizon) {
             if out.verify.as_ref().is_none_or(|o| v.ago < o.ago) {
                 out.verify = Some(v);
@@ -1307,7 +1434,62 @@ API Error: {Reason:UNSUPPORTED_LOCATION}
         for l in &logs {
             println!("{}", crate::utils::mask_path(&l.display().to_string()));
         }
-        let h = history(&logs, Duration::from_secs(600), Duration::from_secs(12 * 3600));
+        let h = history(&logs, Duration::from_secs(3600), Duration::from_secs(12 * 3600));
         println!("refused: {:?}\nanswered: {:?}", h.refused, h.answered);
+        for (ago, r) in &h.refusal_answers {
+            println!("{:>5} s ago  Ответ API Google — {}", ago.as_secs(), r.text());
+        }
+    }
+
+    #[test]
+    fn background_location_refusals_count_as_refusals() {
+        let poll = "W1201 13:28:45.564209    1113 poll.go:251] cloud projects poll failed; keeping \
+previous snapshot: PERMISSION_DENIED (code 403): Your location is not eligible for this service at this time";
+        let aicode = "W1201 13:28:45.023034     554 aicode_scope.go:335] AICode rejected request with \
+LOCATION_NOT_ELIGIBLE; hiding AICode-backed flags on CCPA fallback until AICode succeeds";
+        assert_eq!(count_refusals(poll.as_bytes()), 1);
+        assert_eq!(count_refusals(aicode.as_bytes()), 1);
+        assert_eq!(
+            count_refusals(b"I1201 13:28:41.953315 1 auth_provider.go:1484] SetLocation called with location: \"\""),
+            0
+        );
+    }
+
+    #[test]
+    fn the_apis_own_answer_is_read_out_of_each_refusal_form() {
+        // Lines as the Desktop language server wrote them, 2026-11-19..12-01.
+        let model = "E1201 14:07:49.076920    2578 errorreport.go:282] agent executor error: generating and \
+executing: transport error (InvalidArgument, HTTP 400): User location is not supported for the API use.: \
+FAILED_PRECONDITION (code 400): User location is not supported for the API use.";
+        assert_eq!(
+            describe_refusal(model).text(),
+            "Запрос модели: 400 FAILED_PRECONDITION — «User location is not supported for the API use»"
+        );
+        let poll = "W1201 13:28:45.564209    1113 poll.go:251] cloud projects poll failed; keeping previous \
+snapshot: PERMISSION_DENIED (code 403): Your location is not eligible for this service at this time";
+        assert_eq!(
+            describe_refusal(poll).text(),
+            "Фоновый опрос: 403 PERMISSION_DENIED — «Your location is not eligible for this service at this time»"
+        );
+        let aicode_json = r#"W1123 10:31:53.272629  143808 code_assist_client.go:475] AICode FetchConfig failed, falling back to CCPA ListExperiments: failed to make AI Code FetchConfig request: "403 Forbidden", body: "{\n  \"error\": {\n    \"code\": 403,\n    \"message\": \"Your location is not eligible for this service at this time. Detected location: RU.\",\n    \"status\": \"PERMISSION_DENIED\""#;
+        assert_eq!(
+            describe_refusal(aicode_json).text(),
+            "Голосовой сервис (AICode): 403 PERMISSION_DENIED — «Your location is not eligible for this \
+service at this time», Google определил регион: Россия (RU)"
+        );
+        let aicode = "W1201 14:07:34.685178     404 aicode_scope.go:335] AICode rejected request with \
+LOCATION_NOT_ELIGIBLE; hiding AICode-backed flags on CCPA fallback until AICode succeeds";
+        assert_eq!(
+            describe_refusal(aicode).text(),
+            "Голосовой сервис (AICode): LOCATION_NOT_ELIGIBLE"
+        );
+        let signin = "W1119 07:54:34.345025     603 server_oauth.go:133] Account ineligible: Your current \
+account is not eligible for Antigravity, because it is not currently available in your location.";
+        assert_eq!(count_refusals(signin.as_bytes()), 1);
+        assert_eq!(
+            describe_refusal(signin).text(),
+            "Вход в аккаунт: «Your current account is not eligible for Antigravity, because it is not \
+currently available in your location»"
+        );
     }
 }

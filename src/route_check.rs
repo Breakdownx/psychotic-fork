@@ -297,7 +297,11 @@ impl Report {
         }
     }
 
-    pub fn advice(&self) -> Advice {
+    /// The advice, given whether Google refused the client around the time of
+    /// the check. A clean route under live refusals is not "в порядке": the
+    /// request reached Google from the measured exit and the API answered that
+    /// address with the region error, so the exit is what has to change.
+    pub fn advice_when(&self, refused: bool) -> Advice {
         let restart = "затем перезапустите Antigravity: уже открытые соединения остаются на старом маршруте";
         match self.verdict() {
             Verdict::Ipv6Bypass { iface, confirmed } => Advice {
@@ -371,6 +375,28 @@ impl Report {
                          Проверьте подключение к интернету и VPN."
                     .into(),
             },
+            Verdict::Fine { country } if refused => Advice {
+                ok: false,
+                title: "API Google отдаёт ошибку на ваш адрес".into(),
+                detail: format!(
+                    "Мимо VPN ничего не уходит: {}. Но API Google отвечает на этот адрес ошибкой \
+                     «User location is not supported». Подключитесь к серверу VPN в другой стране, \
+                     {restart}.",
+                    match (&country, self.vpn_default) {
+                        (Some(c), true) => format!(
+                            "запросы Antigravity идут через VPN на этом компьютере и выходят в \
+                             интернет из страны {}",
+                            country_text(c)
+                        ),
+                        (Some(c), false) => format!(
+                            "запросы Antigravity выходят в интернет из страны {} через роутер или \
+                             другое устройство в сети",
+                            country_text(c)
+                        ),
+                        (None, _) => "страну выхода определить не удалось".to_string(),
+                    }
+                ),
+            },
             Verdict::Fine { country } => Advice {
                 ok: true,
                 title: "Маршрут к Google в порядке".into(),
@@ -421,12 +447,6 @@ impl Report {
         out
     }
 }
-
-/// What to try when the route looks right and Google still refuses.
-pub const STILL_REFUSED_HINT: &str = "Если Google всё равно отвечает «User location is not supported», \
-    перезапустите Antigravity: уже открытые соединения остаются на прежнем маршруте. Не помогло — \
-    Google относит адрес вашего VPN-сервера к другому региону, чем Cloudflare: смените сервер. \
-    Если VPN на роутере работает по списку сайтов, добавьте в него googleapis.com.";
 
 fn side_line(s: &Side) -> String {
     let route = match &s.path {
@@ -746,7 +766,7 @@ mod tests {
                 confirmed: false
             }
         );
-        assert!(r.advice().detail.contains("::/0"));
+        assert!(r.advice_when(false).detail.contains("::/0"));
     }
 
     #[test]
@@ -847,7 +867,7 @@ mod tests {
                 other: Some("NL".into())
             }
         );
-        let a = r.advice();
+        let a = r.advice_when(false);
         assert!(!a.ok);
         assert!(a.title.contains("Россия (RU)"));
         assert!(a.detail.contains("Нидерланды (NL)"));
@@ -879,10 +899,36 @@ mod tests {
                 country: Some("KZ".into())
             }
         );
-        let a = r.advice();
+        let a = r.advice_when(false);
         assert!(a.ok);
         assert!(a.detail.contains("Казахстан (KZ)"));
         assert!(a.detail.contains("роутер"));
+    }
+
+    #[test]
+    fn a_clean_route_under_live_refusals_blames_the_address() {
+        // Measured 2026-12-01: MikroTik tunnel to Almaty, every request refused,
+        // the same Mac answered at once through AmneziaWG to the UK.
+        let r = report(
+            false,
+            side(Family::V4, direct("en0"), Some("KZ")),
+            side(Family::V6, Path::NoRoute, None),
+            vec![],
+        );
+        assert!(r.advice_when(false).ok);
+        let a = r.advice_when(true);
+        assert!(!a.ok);
+        assert_eq!(a.title, "API Google отдаёт ошибку на ваш адрес");
+        assert!(a.detail.contains("Казахстан (KZ)"));
+        assert!(a.detail.contains("в другой стране"));
+        // A route that is itself wrong keeps its own verdict under refusals.
+        let leak = report(
+            true,
+            side(Family::V4, tunnel("utun4"), Some("GB")),
+            side(Family::V6, direct("en0"), Some("RU")),
+            vec![],
+        );
+        assert_eq!(leak.advice_when(true).title, "IPv6 идёт мимо VPN");
     }
 
     #[test]
@@ -974,6 +1020,6 @@ f15\nn192.168.88.138:50126->142.250.1.1:5228\n";
         for l in r.lines() {
             println!("{l}");
         }
-        println!("{:#?}", r.advice());
+        println!("{:#?}", r.advice_when(false));
     }
 }

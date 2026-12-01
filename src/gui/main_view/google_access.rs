@@ -6,7 +6,7 @@ use std::time::Duration;
 use eframe::egui;
 
 use crate::gui::{theme, widgets, App, RouteCheck};
-use crate::route_check::{Report, STILL_REFUSED_HINT};
+use crate::route_check::Report;
 use crate::tui::status::{ago_text, plural};
 
 /// What the card draws, read off the app so the drawing can be tested alone.
@@ -16,9 +16,28 @@ pub(super) struct Access<'a> {
     pub refusal: Option<(Duration, usize)>,
     /// A model answer was logged after that refusal.
     pub answered_after: bool,
+    /// The API's own words in the newest refusal, when the log line had them.
+    pub answer: Option<String>,
     pub running: bool,
     /// The last check and how long ago it finished.
     pub done: Option<(&'a Report, Duration)>,
+}
+
+/// How long before a check a refusal still counts as one from the address
+/// the check measured. A refusal starts a check by itself, so a current one
+/// is seconds older than its check; an older one may predate a server switch.
+const REFUSAL_BEFORE_CHECK: Duration = Duration::from_secs(2 * 60);
+
+impl Access<'_> {
+    /// An unanswered refusal from about when the last check measured the exit.
+    pub fn refused_at_check(&self) -> bool {
+        match (self.refusal, self.done) {
+            (Some((refused, _)), Some((_, checked))) => {
+                !self.answered_after && refused <= checked + REFUSAL_BEFORE_CHECK
+            }
+            _ => false,
+        }
+    }
 }
 
 pub(super) fn access_of(app: &App) -> Access<'_> {
@@ -41,9 +60,15 @@ pub(super) fn access_of(app: &App) -> Access<'_> {
     Access {
         refusal,
         answered_after,
+        answer: app.gate.refusal_answers.first().map(|(_, r)| r.text()),
         running,
         done,
     }
+}
+
+/// Whether the last check should be read under a refusal (`Access::refused_at_check`).
+pub(in crate::gui) fn refused_at_check(app: &App) -> bool {
+    access_of(app).refused_at_check()
 }
 
 /// Draws the card. True when «Проверить маршрут к Google» was pressed.
@@ -78,7 +103,7 @@ pub(super) fn google_card(ui: &mut egui::Ui, a: &Access) -> bool {
                     widgets::dot(ui, colors.warn);
                     ui.label(
                         egui::RichText::new(format!(
-                            "Google отказал по региону — {}",
+                            "API Google отказал по региону — {}",
                             ago_text(ago)
                         ))
                         .size(14.0)
@@ -93,10 +118,10 @@ pub(super) fn google_card(ui: &mut egui::Ui, a: &Access) -> bool {
                 } else {
                     String::new()
                 };
-                widgets::hint(
-                    ui,
-                    &format!("«User location is not supported for the API use»{times}"),
-                );
+                let said = a.answer.clone().unwrap_or_else(|| {
+                    "«User location is not supported» или «location is not eligible»".into()
+                });
+                widgets::hint(ui, &format!("{said}{times}"));
             }
             ui.add_space(4.0);
         }
@@ -107,7 +132,7 @@ pub(super) fn google_card(ui: &mut egui::Ui, a: &Access) -> bool {
                 ui.label("Проверяем маршрут к Google…");
             });
         } else if let Some((report, ago)) = a.done {
-            let advice = report.advice();
+            let advice = report.advice_when(a.refused_at_check());
             let color = if advice.ok { colors.ok } else { colors.warn };
             ui.horizontal_wrapped(|ui| {
                 widgets::dot(ui, color);
@@ -121,14 +146,6 @@ pub(super) fn google_card(ui: &mut egui::Ui, a: &Access) -> bool {
             ui.label(egui::RichText::new(&advice.detail).size(13.5));
             for line in report.lines() {
                 widgets::hint(ui, &line);
-            }
-            let refused_now = a.refusal.is_some() && !a.answered_after;
-            if advice.ok && refused_now {
-                ui.label(
-                    egui::RichText::new(STILL_REFUSED_HINT)
-                        .size(13.5)
-                        .color(colors.warn),
-                );
             }
             widgets::hint(ui, &format!("Проверено {}", ago_text(ago)));
         } else if a.refusal.is_none() {
@@ -193,13 +210,14 @@ mod tests {
         let labels = drawn(&Access {
             refusal: Some((Duration::from_secs(5 * 60), 2)),
             answered_after: false,
+            answer: None,
             running: true,
             done: None,
         });
         for want in [
             "Доступ к Google",
-            "Google отказал по региону — 5 минут назад",
-            "«User location is not supported for the API use», 2 раза за 10 минут",
+            "API Google отказал по региону — 5 минут назад",
+            "«User location is not supported» или «location is not eligible», 2 раза за 10 минут",
             "Проверяем маршрут к Google…",
             "Проверить маршрут к Google",
         ] {
@@ -208,18 +226,35 @@ mod tests {
     }
 
     #[test]
-    fn a_fine_route_under_a_live_refusal_says_what_else_to_try() {
+    fn a_clean_route_under_a_live_refusal_blames_the_address() {
         let report = fine_report();
         let labels = drawn(&Access {
             refusal: Some((Duration::from_secs(60), 1)),
             answered_after: false,
+            answer: None,
             running: false,
             done: Some((&report, Duration::from_secs(5))),
         });
-        assert!(labels.iter().any(|s| s == "Маршрут к Google в порядке"));
+        assert!(labels.iter().any(|s| s == "API Google отдаёт ошибку на ваш адрес"));
+        assert!(!labels.iter().any(|s| s == "Маршрут к Google в порядке"));
         assert!(labels.iter().any(|s| s == "IPv4: напрямую через en0, выход — Казахстан (KZ)"));
-        assert!(labels.iter().any(|s| s == STILL_REFUSED_HINT));
         assert!(labels.iter().any(|s| s == "Проверено только что"));
+    }
+
+    #[test]
+    fn a_refusal_from_before_a_server_switch_is_not_pinned_on_the_new_exit() {
+        // Refused 20 minutes ago, checked a minute ago after switching to the UK.
+        let mut report = fine_report();
+        report.v4.exit = Some("GB".into());
+        let labels = drawn(&Access {
+            refusal: Some((Duration::from_secs(20 * 60), 0)),
+            answered_after: false,
+            answer: None,
+            running: false,
+            done: Some((&report, Duration::from_secs(60))),
+        });
+        assert!(labels.iter().any(|s| s == "Маршрут к Google в порядке"));
+        assert!(!labels.iter().any(|s| s == "API Google отдаёт ошибку на ваш адрес"));
     }
 
     #[test]
@@ -228,12 +263,30 @@ mod tests {
         let labels = drawn(&Access {
             refusal: Some((Duration::from_secs(4 * 60), 0)),
             answered_after: true,
+            answer: None,
             running: false,
             done: Some((&report, Duration::from_secs(5))),
         });
         assert!(labels
             .iter()
             .any(|s| s == "Последний отказ по региону — 4 минуты назад, после него Google ответил."));
-        assert!(!labels.iter().any(|s| s == STILL_REFUSED_HINT));
+        assert!(labels.iter().any(|s| s == "Маршрут к Google в порядке"));
+    }
+
+    #[test]
+    fn the_apis_own_words_replace_the_generic_hint() {
+        let labels = drawn(&Access {
+            refusal: Some((Duration::from_secs(30), 3)),
+            answered_after: false,
+            answer: Some(
+                "Запрос модели: 400 FAILED_PRECONDITION — «User location is not supported for the API use»"
+                    .into(),
+            ),
+            running: true,
+            done: None,
+        });
+        assert!(labels.iter().any(|s| s
+            == "Запрос модели: 400 FAILED_PRECONDITION — «User location is not supported for the API use», \
+3 раза за 10 минут"));
     }
 }

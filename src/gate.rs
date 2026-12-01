@@ -337,6 +337,9 @@ pub struct View {
     pub unauthorized: Option<crate::ls_log::Sighting>,
     /// Google-side failures (503/429/500) over the answers' horizon, for the report.
     pub server_errors: Option<crate::ls_log::Sighting>,
+    /// What the API answered in the refusals inside `RECENT`, each distinct
+    /// answer once, newest first, aged like the rest.
+    pub refusal_answers: Vec<(Duration, crate::ls_log::Refusal)>,
     /// The relay's record, or `None` when there is none or it has gone stale.
     pub relay: Option<Report>,
     /// Whether this window reaches the internet, asked only while the relay is
@@ -426,6 +429,7 @@ fn watch(tx: Sender<Signal>, wake: Box<dyn Fn() + Send>) {
     let mut overloaded: Option<(crate::ls_log::Overload, Instant)> = None;
     let mut server_errors: Option<(crate::ls_log::Sighting, Instant)> = None;
     let mut unauthorized: Option<(crate::ls_log::Sighting, Instant)> = None;
+    let mut refusal_answers: Option<(Vec<(Duration, crate::ls_log::Refusal)>, Instant)> = None;
     // The first tick scans whatever is already there: a user who hits the gate
     // and *then* opens this window is the case this whole path exists for.
     let mut scan = true;
@@ -471,6 +475,9 @@ fn watch(tx: Sender<Signal>, wake: Box<dyn Fn() + Send>) {
             overloaded = h.overloaded.map(|o| (o, at)).or(overloaded);
             unauthorized = h.unauthorized.map(|s| (s, at)).or(unauthorized);
             server_errors = h.server_errors.map(|s| (s, at)).or(server_errors);
+            if !h.refusal_answers.is_empty() {
+                refusal_answers = Some((h.refusal_answers, at));
+            }
         }
 
         let view = View {
@@ -509,6 +516,15 @@ fn watch(tx: Sender<Signal>, wake: Box<dyn Fn() + Send>) {
                 let ago = s.ago + at.elapsed();
                 (ago <= ANSWER_RECENT).then_some(crate::ls_log::Sighting { ago, ..s })
             }),
+            refusal_answers: refusal_answers
+                .as_ref()
+                .map(|(list, at)| {
+                    list.iter()
+                        .map(|(ago, r)| (*ago + at.elapsed(), r.clone()))
+                        .filter(|(ago, _)| *ago <= RECENT)
+                        .collect()
+                })
+                .unwrap_or_default(),
             relay: read().filter(|r| !r.is_stale()),
             net_ok: None,
         };
@@ -584,7 +600,14 @@ fn worth_sending(fresh: &View, shown: &View) -> bool {
         (Some(a), Some(b)) => a.count != b.count || a.ago < b.ago || a.model != b.model,
         (a, b) => a.is_some() != b.is_some(),
     };
-    newer(fresh.seen, shown.seen)
+    let answers_changed = fresh.refusal_answers.len() != shown.refusal_answers.len()
+        || fresh
+            .refusal_answers
+            .iter()
+            .zip(&shown.refusal_answers)
+            .any(|((a_ago, a), (b_ago, b))| a != b || a_ago < b_ago);
+    answers_changed
+        || newer(fresh.seen, shown.seen)
         || newer(fresh.answered, shown.answered)
         || newer(fresh.refused_long, shown.refused_long)
         || newer(fresh.unauthorized, shown.unauthorized)
@@ -604,6 +627,37 @@ mod tests {
         })
     }
 
+    /// A new answer from the API is news; the same one growing older is not.
+    #[test]
+    fn a_new_api_answer_wakes_the_window_and_an_older_one_does_not() {
+        let answer = |status: &str| crate::ls_log::Refusal {
+            call: "Запрос модели",
+            code: Some(400),
+            status: Some(status.into()),
+            message: None,
+            detected: None,
+        };
+        let shown = View {
+            seen: seen(60, 1),
+            refusal_answers: vec![(Duration::from_secs(60), answer("FAILED_PRECONDITION"))],
+            ..View::default()
+        };
+        let aged = View {
+            seen: seen(63, 1),
+            refusal_answers: vec![(Duration::from_secs(63), answer("FAILED_PRECONDITION"))],
+            ..View::default()
+        };
+        assert!(!worth_sending(&aged, &shown));
+        let another = View {
+            refusal_answers: vec![
+                (Duration::from_secs(1), answer("PERMISSION_DENIED")),
+                (Duration::from_secs(63), answer("FAILED_PRECONDITION")),
+            ],
+            ..aged.clone()
+        };
+        assert!(worth_sending(&another, &shown));
+    }
+
     /// The tick must not wake the window just because time passed: the only
     /// news is a newer refusal, a different count, or one appearing/expiring.
     #[test]
@@ -618,6 +672,7 @@ mod tests {
             unauthorized: None,
             relay: None,
             net_ok: None,
+            refusal_answers: Vec::new(),
         };
         let older = View {
             seen: seen(123, 2),
@@ -724,6 +779,7 @@ mod tests {
             unauthorized: None,
             relay: Some(base),
             net_ok: None,
+            refusal_answers: Vec::new(),
         };
         assert!(!worth_sending(
             &View {

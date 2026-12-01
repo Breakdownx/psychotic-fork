@@ -45,7 +45,10 @@ pub(crate) enum RouteCheck {
 /// A refusal this recent starts the route check by itself, unless one ran
 /// within `AUTO_CHECK_GAP`: the question a fresh 400 raises is "which way did
 /// that request leave", and the answer goes stale as the VPN reconnects.
-const AUTO_CHECK_GAP: Duration = Duration::from_secs(2 * 60);
+///
+/// Five minutes, not less: a blocked client's background polls are refused
+/// every few seconds, and each check is two HTTPS probes and an `lsof`.
+const AUTO_CHECK_GAP: Duration = Duration::from_secs(5 * 60);
 
 #[derive(Debug, PartialEq, Eq)]
 enum Screen {
@@ -80,6 +83,9 @@ pub struct App {
     route: RouteCheck,
     /// Set by a fresh refusal while draining, acted on with the context in hand.
     wants_route_check: bool,
+    /// The API answers already written to the journal in this run of
+    /// refusals; cleared when the refusals stop, so the next run is told again.
+    logged_answers: Vec<crate::ls_log::Refusal>,
 
     log: Journal,
     /// Ctrl+A over the journal. Our own, because egui's label selection is per
@@ -151,6 +157,7 @@ impl App {
             gate_rx,
             route: RouteCheck::Idle,
             wants_route_check: false,
+            logged_answers: Vec::new(),
             log,
             log_all_selected: false,
             busy: None,
@@ -280,19 +287,23 @@ impl App {
     /// The route check finished: kept for the card and written to the journal,
     /// which is what a user copies into a support thread.
     fn route_checked(&mut self, report: crate::route_check::Report) {
-        let advice = report.advice();
-        let level = if advice.ok { ops::Level::Ok } else { ops::Level::Warn };
-        self.log.push(level, format!("Маршрут к Google: {}", advice.title));
-        for line in report.lines() {
-            self.log.push(ops::Level::Info, line);
-        }
-        if !advice.ok {
-            self.log.push(ops::Level::Info, advice.detail.clone());
-        }
         self.route = RouteCheck::Done {
             report,
             at: Instant::now(),
         };
+        let RouteCheck::Done { report, .. } = &self.route else {
+            return;
+        };
+        let advice = report.advice_when(main_view::refused_at_check(self));
+        let lines = report.lines();
+        let level = if advice.ok { ops::Level::Ok } else { ops::Level::Warn };
+        self.log.push(level, format!("Маршрут к Google: {}", advice.title));
+        for line in lines {
+            self.log.push(ops::Level::Info, line);
+        }
+        if !advice.ok {
+            self.log.push(ops::Level::Info, advice.detail);
+        }
     }
 
     /// The user went to System Settings from the App Management note; now the
@@ -344,16 +355,26 @@ impl App {
                         RouteCheck::Running(_) => false,
                         RouteCheck::Done { at, .. } => at.elapsed() >= AUTO_CHECK_GAP,
                     };
-                // Once per new refusal, not per tick: the count only grows
-                // with one, and shrinks as old ones age out of the window.
-                let newer = match (view.seen, self.gate.seen) {
-                    (Some(v), Some(s)) => v.count > s.count,
-                    (v, _) => v.is_some(),
-                };
-                if newer {
+                // What the API answered, each distinct answer once per run of
+                // refusals: a blocked client's background polls are refused
+                // every few seconds with the same words.
+                if view.seen.is_none() {
+                    self.logged_answers.clear();
+                }
+                for (_, answer) in view.refusal_answers.iter().rev() {
+                    if !self.logged_answers.contains(answer) {
+                        self.log
+                            .push(ops::Level::Warn, format!("Ответ API Google — {}", answer.text()));
+                        self.logged_answers.push(answer.clone());
+                    }
+                }
+                if view.seen.is_some()
+                    && self.gate.seen.is_none()
+                    && view.refusal_answers.is_empty()
+                {
                     self.log.push(
                         ops::Level::Warn,
-                        "Google отказал Antigravity по региону: «User location is not supported»".into(),
+                        "API Google отказал Antigravity по региону".into(),
                     );
                 }
                 self.gate = view;
