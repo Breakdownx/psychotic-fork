@@ -123,15 +123,109 @@ fn write_binary(bin_path: &Path, data: &[u8]) -> Result<(), String> {
 /// the old inode keeps running), so this is a belt-and-braces retry helper there.
 #[cfg(target_os = "windows")]
 pub fn kill_holder(bin_path: &Path) {
-    let file_name = bin_path
+    kill_pids(&processes_of(bin_path), false);
+}
+
+/// Every running process of one image name, with the file it runs from. `None`
+/// where Windows does not let this process ask (another user's, an elevated one).
+#[cfg(target_os = "windows")]
+fn running_images(matches: impl Fn(&str) -> bool) -> Vec<(u32, Option<PathBuf>)> {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+    let mut found = Vec::new();
+    // SAFETY: the snapshot handle is checked and closed, and the entry is a
+    // plain struct whose size is set as the API requires.
+    unsafe {
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snapshot == INVALID_HANDLE_VALUE {
+            return found;
+        }
+        let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        let mut more = Process32FirstW(snapshot, &mut entry) != 0;
+        while more {
+            let len = entry
+                .szExeFile
+                .iter()
+                .position(|c| *c == 0)
+                .unwrap_or(entry.szExeFile.len());
+            if matches(&String::from_utf16_lossy(&entry.szExeFile[..len])) {
+                found.push((entry.th32ProcessID, image_path(entry.th32ProcessID)));
+            }
+            more = Process32NextW(snapshot, &mut entry) != 0;
+        }
+        CloseHandle(snapshot);
+    }
+    found
+}
+
+#[cfg(target_os = "windows")]
+fn image_path(pid: u32) -> Option<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    let mut buf = vec![0u16; 32_768];
+    let mut len = buf.len() as u32;
+    // SAFETY: the handle is checked and closed; `len` is the buffer's length.
+    let ok = unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if process.is_null() {
+            return None;
+        }
+        let ok = QueryFullProcessImageNameW(process, 0, buf.as_mut_ptr(), &mut len);
+        CloseHandle(process);
+        ok
+    };
+    (ok != 0).then(|| PathBuf::from(std::ffi::OsString::from_wide(&buf[..len as usize])))
+}
+
+/// The processes running `image` itself. Another product's of the same name is
+/// not one of them: Windsurf ships `language_server_windows_x64.exe` too.
+///
+/// A process whose path cannot be read counts as a match, as every process of
+/// the name did before: the write must not stay blocked by a holder that could
+/// not be identified.
+#[cfg(target_os = "windows")]
+fn processes_of(image: &Path) -> Vec<u32> {
+    let name = image
         .file_name()
         .unwrap_or_default()
         .to_string_lossy()
         .to_string();
+    let key = |p: &Path| {
+        fs::canonicalize(p)
+            .unwrap_or_else(|_| p.to_path_buf())
+            .to_string_lossy()
+            .to_lowercase()
+    };
+    let wanted = key(image);
+    running_images(|n| n.eq_ignore_ascii_case(&name))
+        .into_iter()
+        .filter(|(_, path)| path.as_deref().is_none_or(|p| key(p) == wanted))
+        .map(|(pid, _)| pid)
+        .collect()
+}
+
+/// `taskkill` by process id, with everything those processes started if `tree`.
+#[cfg(target_os = "windows")]
+fn kill_pids(pids: &[u32], tree: bool) {
+    if pids.is_empty() {
+        return;
+    }
     let mut cmd = Command::new("taskkill");
-    cmd.args(["/F", "/IM", &file_name])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+    cmd.arg("/F");
+    if tree {
+        cmd.arg("/T");
+    }
+    for pid in pids {
+        cmd.args(["/PID", &pid.to_string()]);
+    }
+    cmd.stdout(Stdio::null()).stderr(Stdio::null());
     crate::utils::no_window(&mut cmd).output().ok();
 }
 
@@ -212,16 +306,7 @@ pub fn owner_app(target: &Path) -> Option<PathBuf> {
 /// server kill is all there is.
 #[cfg(target_os = "windows")]
 pub fn quit_app(app: &Path) {
-    let name = app
-        .file_name()
-        .unwrap_or_default()
-        .to_string_lossy()
-        .to_string();
-    let mut cmd = Command::new("taskkill");
-    cmd.args(["/F", "/T", "/IM", &name])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    crate::utils::no_window(&mut cmd).output().ok();
+    kill_pids(&processes_of(app), true);
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -686,25 +771,38 @@ pub fn kill_affected_processes() {
     thread::sleep(Duration::from_millis(1000));
 }
 
-/// Stops the language server / CLI so their files can be replaced. Never the
-/// editor shell itself - that would lose the user's unsaved work (D9).
+/// Stops Antigravity - the app, the CLI and their language servers - so their
+/// files can be replaced.
 #[cfg(target_os = "windows")]
 fn kill_platform_processes() {
-    let processes = [
-        "Antigravity.exe",
-        "Antigravity CLI.exe",
-        "Antigravity IDE.exe",
+    kill_pids(&affected_processes(), false);
+}
+
+/// The app and the CLI go by their names, which are Antigravity's alone. A
+/// language server's name is not, so it counts only when it runs from inside an
+/// Antigravity install - or when Windows does not say where it runs from.
+#[cfg(target_os = "windows")]
+pub fn affected_processes() -> Vec<u32> {
+    const OWN: [&str; 4] = [
+        "antigravity.exe",
+        "antigravity cli.exe",
+        "antigravity ide.exe",
         "agy.exe",
-        "language_server.exe",
-        "language_server_windows_x64.exe",
     ];
-    for p in processes.iter() {
-        let mut cmd = Command::new("taskkill");
-        cmd.args(["/F", "/IM", p])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        crate::utils::no_window(&mut cmd).output().ok();
-    }
+    const SERVERS: [&str; 2] = ["language_server.exe", "language_server_windows_x64.exe"];
+    let own = running_images(|n| OWN.contains(&n.to_lowercase().as_str()));
+    let servers = running_images(|n| SERVERS.contains(&n.to_lowercase().as_str()))
+        .into_iter()
+        .filter(|(_, path)| path.as_deref().is_none_or(is_antigravity_server));
+    own.into_iter().chain(servers).map(|(pid, _)| pid).collect()
+}
+
+#[cfg(target_os = "windows")]
+fn is_antigravity_server(path: &Path) -> bool {
+    owner_app(path).is_some()
+        || path
+            .ancestors()
+            .any(|dir| dir.file_name().is_some_and(|n| n.eq_ignore_ascii_case("antigravity")))
 }
 
 /// The Linux/macOS side: every binary the patcher targets in every install it
@@ -773,8 +871,10 @@ pub fn patch_all_binaries(inst: &Path) -> BinarySummary {
 /// What a read-only look at one install found. Nothing here writes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FileState {
-    /// The patched name is present - this file is done.
+    /// The patched name is present and the original is not - this file is done.
     Patched,
+    /// Both names are present: the gate may still be there.
+    Partial,
     /// The original name is present and the patched one is not.
     Unpatched,
     /// Neither name is there: a build we do not know how to patch.
@@ -869,8 +969,11 @@ fn inspect_file_stream(bin_path: &Path, chunk_size: usize) -> FileState {
     let mut buf = vec![0u8; chunk_size.max(max_needle)];
     let mut overlap = 0;
     let mut found_unpatched = false;
+    let mut found_patched = false;
 
-    loop {
+    // To the end of the file unless both names turn up: a patched name says
+    // nothing about what is left after it.
+    while !(found_unpatched && found_patched) {
         let mut bytes_read = 0;
         while overlap + bytes_read < buf.len() {
             match file.read(&mut buf[overlap + bytes_read..]) {
@@ -887,8 +990,8 @@ fn inspect_file_stream(bin_path: &Path, chunk_size: usize) -> FileState {
 
         let valid_len = overlap + bytes_read;
         let slice = &buf[..valid_len];
-        if contains_subslice(slice, &patched) {
-            return FileState::Patched;
+        if !found_patched && contains_subslice(slice, &patched) {
+            found_patched = true;
         }
         if !found_unpatched && contains_subslice(slice, &unpatched) {
             found_unpatched = true;
@@ -902,11 +1005,37 @@ fn inspect_file_stream(bin_path: &Path, chunk_size: usize) -> FileState {
         buf.copy_within(valid_len - overlap..valid_len, 0);
     }
 
-    if found_unpatched {
-        FileState::Unpatched
-    } else {
-        FileState::SignatureMissing
+    match (found_patched, found_unpatched) {
+        (true, false) => FileState::Patched,
+        (true, true) => FileState::Partial,
+        (false, true) => FileState::Unpatched,
+        (false, false) => FileState::SignatureMissing,
     }
+}
+
+/// Whether a patched binary carries the tier field the sign-in gate is read
+/// from (`..._tiers`, `...Tiers`, `..._tier_id`). Without it the rename may have
+/// hit unrelated text only. A hint and never a condition for patching: a build
+/// this was not measured on may spell the field another way and still work.
+pub fn has_gate_field(bin_path: &Path) -> bool {
+    let (_, patched) = field_signatures();
+    let Ok(data) = fs::read(bin_path) else {
+        return true;
+    };
+    [b"_tier".as_slice(), b"Tier"]
+        .iter()
+        .any(|tail| contains_subslice(&data, &[patched.as_slice(), tail].concat()))
+}
+
+/// The journal line for a freshly patched install whose binary lacks that field.
+pub fn gate_field_warning(bin_path: &Path) -> Option<String> {
+    (!has_gate_field(bin_path)).then(|| {
+        format!(
+            "{}: знакомое место проверки не найдено, патч применён по общему признаку. \
+             Если вход не работает, дождитесь новой версии анлокера.",
+            bin_path.file_name().unwrap_or_default().to_string_lossy()
+        )
+    })
 }
 
 /// Reads every native binary of one install and reports whether each carries the
@@ -995,6 +1124,75 @@ mod tests {
         assert!(!re.is_match(
             "/Applications/Antigravity IDE.app/Contents/Resources/bin/language_server_old --x"
         ));
+    }
+
+    /// Not a test: the process the next one starts copies of.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "a helper process; waits only when started by the test below"]
+    fn helper_that_waits() {
+        if std::env::var_os("AG_TEST_WAIT").is_some() {
+            thread::sleep(Duration::from_secs(60));
+        }
+    }
+
+    /// Two products' language servers of one name (Windsurf ships one): only the
+    /// one running from the file being patched is closed.
+    #[cfg(windows)]
+    #[test]
+    fn a_namesake_of_another_product_is_not_killed() {
+        let root = std::env::temp_dir().join(format!("ag_kill_by_path_{}", std::process::id()));
+        // A name nothing else on the machine runs under, whatever is installed.
+        let name = format!("ag_test_server_{}.exe", std::process::id());
+        let start = |product: &str| {
+            let dir = root.join(product);
+            fs::create_dir_all(&dir).unwrap();
+            let exe = dir.join(&name);
+            fs::copy(std::env::current_exe().unwrap(), &exe).unwrap();
+            let child = Command::new(&exe)
+                .args(["--ignored", "--exact", "patch_binary::tests::helper_that_waits"])
+                .env("AG_TEST_WAIT", "1")
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            (exe, child)
+        };
+        let (ours, mut our_child) = start("Antigravity");
+        let (theirs, mut their_child) = start("Windsurf");
+        thread::sleep(Duration::from_millis(500));
+        assert_eq!(processes_of(&ours), vec![our_child.id()]);
+        assert_eq!(processes_of(&theirs), vec![their_child.id()]);
+
+        // The other spelling of the same path is the same file.
+        let upper = PathBuf::from(ours.to_string_lossy().to_uppercase());
+        assert_eq!(processes_of(&upper), vec![our_child.id()]);
+
+        kill_holder(&ours);
+        our_child.wait().unwrap();
+        assert!(their_child.try_wait().unwrap().is_none(), "the namesake lives");
+        // The lock is gone with it, which is what the kill is for.
+        // A moment later at worst: a scanner may still be reading the copy.
+        let freed = (0..20).any(|_| {
+            write_atomic(&ours, b"patched").is_ok() || {
+                thread::sleep(Duration::from_millis(250));
+                false
+            }
+        });
+        assert!(freed, "the file is still locked");
+
+        quit_app(&theirs);
+        their_child.wait().unwrap();
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_server_counts_as_antigravity_s_only_inside_its_install() {
+        let tail = r"resources\app\extensions\x\bin\language_server_windows_x64.exe";
+        let in_programs = Path::new(r"C:\Users\u\AppData\Local\Programs");
+        assert!(is_antigravity_server(&in_programs.join("Antigravity").join(tail)));
+        assert!(!is_antigravity_server(&in_programs.join("Windsurf").join(tail)));
     }
 
     #[cfg(windows)]
@@ -1272,6 +1470,41 @@ mod tests {
         fs::write(&bin_unpatched, &data).expect("write file");
         assert_eq!(inspect_file(&bin_unpatched), FileState::Unpatched);
 
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A file with both names is not done, whichever comes first and however far
+    /// apart they are; patching it again finishes the job.
+    #[test]
+    fn a_half_patched_file_does_not_read_as_patched() {
+        let dir = std::env::temp_dir().join(format!("ag_inspect_partial_{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let bin = dir.join("language_server");
+        let gap = vec![b'x'; 2 * INSPECT_CHUNK_SIZE];
+        for (first, second) in [("inexigible", "ineligible"), ("ineligible", "inexigible")] {
+            let data = [first.as_bytes(), &gap, second.as_bytes()].concat();
+            fs::write(&bin, data).unwrap();
+            assert_eq!(inspect_file(&bin), FileState::Partial);
+            assert_eq!(repatch_if_needed(&bin), RepatchOutcome::Repatched(1));
+            assert_eq!(inspect_file(&bin), FileState::Patched);
+        }
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_rename_that_hit_no_tier_field_is_worth_a_warning() {
+        let dir = std::env::temp_dir().join(format!("ag_gate_field_{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let bin = dir.join("language_server");
+        for (text, known) in [
+            ("json=inexigible_tiers,", true),
+            ("R.inexigibleTiers.", true),
+            ("you are inexigible for a refund", false),
+        ] {
+            fs::write(&bin, text).unwrap();
+            assert_eq!(has_gate_field(&bin), known, "{text}");
+            assert_eq!(gate_field_warning(&bin).is_none(), known, "{text}");
+        }
         fs::remove_dir_all(&dir).ok();
     }
 

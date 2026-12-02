@@ -68,10 +68,13 @@ pub fn run() -> i32 {
                 let wanted = match file_state {
                     FileState::Unpatched => settings.client_patch || settings.auto_patch_wanted(),
                     FileState::Patched => !settings.client_patch,
+                    FileState::Partial => true,
                     _ => false,
                 };
                 if wanted && crate::macos::write_blocked_by_app_management(file) {
-                    let what = if *file_state == FileState::Patched {
+                    let take_off = *file_state == FileState::Patched
+                        || (*file_state == FileState::Partial && !settings.client_patch);
+                    let what = if take_off {
                         "снять патч"
                     } else {
                         "записать"
@@ -112,6 +115,7 @@ pub fn run() -> i32 {
 fn describe(state: &FileState) -> String {
     match state {
         FileState::Patched => "патч применён".to_string(),
+        FileState::Partial => "пропатчен частично".to_string(),
         FileState::Unpatched => "не пропатчен".to_string(),
         FileState::SignatureMissing => "сигнатура не найдена".to_string(),
         FileState::Unreadable(e) => format!("не читается ({e})"),

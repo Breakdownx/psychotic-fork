@@ -411,9 +411,8 @@ fn inspect(target: &Path, st: &mut FileState) -> Option<Noticed> {
                     || low.contains("os error 32")
                     || low.contains("os error 33")
             };
-            // `kill_holder` closes processes by image name, so it only means
-            // anything for a native binary; asking Windows to kill `main.js`
-            // would be a wasted spawn.
+            // `kill_holder` closes the processes running the file, so it only
+            // means anything for a native binary, never for `main.js`.
             let is_native = target.extension().and_then(|e| e.to_str()) != Some("js");
 
             if !is_native || !looks_locked {

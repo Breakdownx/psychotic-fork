@@ -111,14 +111,15 @@ fn stop_services() -> Result<(), String> {
 
 #[cfg(windows)]
 fn stop_clients() -> Vec<String> {
-    ps(r#"
-$names=@('Antigravity','Antigravity IDE','Antigravity CLI','agy','language_server','language_server_windows_x64')
-foreach ($p in @(Get-Process -Name $names -ErrorAction SilentlyContinue)) {
-  try { Stop-Process -InputObject $p -Force; $p.WaitForExit(5000) | Out-Null }
-  catch { if (Get-Process -Id $p.Id -ErrorAction SilentlyContinue) { throw } }
-}
-if (Get-Process -Name $names -ErrorAction SilentlyContinue) { throw 'Antigravity не закрыт' }
-"#).err().into_iter().collect()
+    // Once more for what the app restarted meanwhile: a language server killed
+    // ahead of its app comes back within seconds.
+    for _ in 0..5 {
+        crate::patch_binary::kill_affected_processes();
+        if crate::patch_binary::affected_processes().is_empty() {
+            return Vec::new();
+        }
+    }
+    vec!["Antigravity не закрыт".into()]
 }
 
 #[cfg(not(windows))]

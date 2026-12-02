@@ -50,7 +50,11 @@ pub struct InstallOutcome {
 pub fn process_install(install: &Path) -> Result<InstallOutcome, String> {
     // Patch all relevant binaries (Language Server / CLI).
     let bin_summary = patch_all_binaries(install);
-    let mut warnings: Vec<String> = Vec::new();
+    let mut warnings: Vec<String> = patch_binary::binary_targets(install)
+        .iter()
+        .filter(|bin| patch_binary::inspect_file(bin) == patch_binary::FileState::Patched)
+        .filter_map(|bin| patch_binary::gate_field_warning(bin))
+        .collect();
 
     #[cfg(target_os = "macos")]
     let resources = macos::resources_dir(install);

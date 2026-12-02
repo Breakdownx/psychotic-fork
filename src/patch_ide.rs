@@ -20,17 +20,22 @@ fn backup_path(target: &Path) -> PathBuf {
     PathBuf::from(s)
 }
 
-/// Copies `target` to its `.ag_backup` once - never overwriting an existing one,
-/// which is by construction the pristine copy from before we ever touched it.
+/// Copies `target` to its `.ag_backup`. A patched target keeps the copy it has -
+/// that one is its pristine file. A target carrying no edit of ours *is* the
+/// pristine file, so a copy left from before a client update is replaced: kept,
+/// the next revert put the previous version's `main.js` into the new IDE.
 /// Best-effort: a failed backup must not stop a patch (the same-marker check
 /// still prevents double-patching), but it is logged so a missing backup is not
 /// silent.
 fn backup_once(target: &Path) {
     let bak = backup_path(target);
-    if bak.exists() {
+    if bak.exists() && fs::read_to_string(target).map_or(true, |c| carries_our_edit(&c)) {
         return;
     }
-    if let Err(e) = fs::copy(target, &bak) {
+    // Through a temp: a copy that fails half way must not cost the old backup.
+    let tmp = crate::patch_binary::temp_path(&bak);
+    if let Err(e) = fs::copy(target, &tmp).and_then(|_| fs::rename(&tmp, &bak)) {
+        let _ = fs::remove_file(&tmp);
         eprintln!("  [WARN] бэкап {} не создан: {}", target.display(), e);
     }
 }
@@ -63,8 +68,19 @@ fn write_atomic(path: &Path, content: &str) -> std::io::Result<()> {
 /// A backup is the only faithful revert (the body was rewritten, not marked), so
 /// this prefers it. Without a backup the rewritten body cannot be recovered;
 /// report that failure and retain the marker for the next attempt.
+///
+/// A target with no edit of ours is left as it is whatever backup lies beside
+/// it: the client replaced the file in an update, and the backup is the previous
+/// version's.
 fn restore_js(target: &Path) -> Result<bool, String> {
     let bak = backup_path(target);
+    let content = fs::read_to_string(target).map_err(|e| format!("{}: {e}", target.display()))?;
+    if !carries_our_edit(&content) {
+        if bak.exists() {
+            fs::remove_file(&bak).map_err(|e| format!("не удалить бэкап: {e}"))?;
+        }
+        return Ok(false);
+    }
     if bak.exists() {
         let data = fs::read(&bak).map_err(|e| format!("не прочитать бэкап: {}", e))?;
         let text = String::from_utf8_lossy(&data).into_owned();
@@ -73,7 +89,6 @@ fn restore_js(target: &Path) -> Result<bool, String> {
         fs::remove_file(&bak).map_err(|e| format!("не удалить бэкап: {e}"))?;
         return Ok(true);
     }
-    let content = fs::read_to_string(target).map_err(|e| format!("{}: {e}", target.display()))?;
     if has_marker(&content) {
         return Err(format!(
             "{}: бэкап отсутствует — для полного отката переустановите Antigravity",
@@ -111,6 +126,14 @@ pub fn unpatch_ide_js(inst: &Path) -> Vec<(String, Result<bool, String>)> {
         out.push(("extension.js".to_string(), restore_js(&ext)));
     }
     out
+}
+
+/// Whether any release's edit is in the file. Wider than `has_marker`: older
+/// formats carry a fence and no trailing marker, and must still be reverted.
+fn carries_our_edit(content: &str) -> bool {
+    has_marker(content)
+        || detect_stacked_ide(content)
+        || content.contains("/*[AG_EXT_PATCHED]*/")
 }
 
 fn detect_stacked_ide(content: &str) -> bool {
@@ -553,6 +576,56 @@ mod tests {
         // Nothing left to undo now.
         assert_eq!(restore_js(&target).unwrap(), false);
 
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A client update writes a new main.js over the patched one and leaves our
+    /// backup beside it. The revert must never put the old version back.
+    #[test]
+    fn a_backup_from_before_a_client_update_is_never_restored() {
+        let dir = std::env::temp_dir().join(format!("ag_js_stale_backup_{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let js = dir.join("main.js");
+
+        // Updated and not patched again: the new file stays, the backup goes.
+        fs::write(&js, "v1").unwrap();
+        backup_once(&js);
+        fs::write(&js, "v2").unwrap();
+        assert_eq!(restore_js(&js).unwrap(), false);
+        assert_eq!(fs::read_to_string(&js).unwrap(), "v2");
+        assert!(!backup_path(&js).exists());
+
+        // Updated and patched again: the revert gives v2, not v1.
+        fs::write(&js, "v1").unwrap();
+        backup_once(&js);
+        fs::write(&js, "v2").unwrap();
+        backup_once(&js);
+        fs::write(&js, "patched v2\n// UNLOCKED").unwrap();
+        assert_eq!(restore_js(&js).unwrap(), true);
+        assert_eq!(fs::read_to_string(&js).unwrap(), "v2");
+
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Files patched by older releases carry a fence instead of the trailing
+    /// marker; their backup is kept and restored all the same.
+    #[test]
+    fn every_older_patch_format_is_still_reverted() {
+        let dir = std::env::temp_dir().join(format!("ag_js_old_formats_{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let js = dir.join("main.js");
+        for old in [
+            "x\n// UNLOCKED",
+            "/*[AG_PATCHED]*/x",
+            "// [AG_PROXY_HOOK]\nx",
+            "/*[AG_EXT_PATCHED]*/\nx",
+        ] {
+            fs::write(&js, old).unwrap();
+            fs::write(backup_path(&js), "original").unwrap();
+            backup_once(&js);
+            assert_eq!(restore_js(&js).unwrap(), true, "{old}");
+            assert_eq!(fs::read_to_string(&js).unwrap(), "original", "{old}");
+        }
         fs::remove_dir_all(&dir).ok();
     }
 

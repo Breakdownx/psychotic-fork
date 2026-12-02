@@ -887,9 +887,17 @@ fn patch_found(ctx: &mut Ctx, found: Vec<(&'static str, PathBuf)>) -> bool {
         let mut patched = 0usize;
         let mut unknown = 0usize;
         let mut failed: Option<String> = None;
-        for (_, outcome) in crate::watchdog::patch_now(&inst) {
+        for (target, outcome) in crate::watchdog::patch_now(&inst) {
             match outcome {
-                patch_binary::RepatchOutcome::Repatched(_) => patched += 1,
+                patch_binary::RepatchOutcome::Repatched(_) => {
+                    patched += 1;
+                    // The IDE's main.js has a pattern of its own.
+                    if target.extension().and_then(|e| e.to_str()) != Some("js") {
+                        if let Some(w) = patch_binary::gate_field_warning(&target) {
+                            ctx.log(Level::Warn, w);
+                        }
+                    }
+                }
                 patch_binary::RepatchOutcome::AlreadyPatched => {}
                 patch_binary::RepatchOutcome::SignatureMissing => unknown += 1,
                 patch_binary::RepatchOutcome::Failed(e)
@@ -1059,7 +1067,12 @@ fn disable_client_patch(ctx: &mut Ctx) {
         let patched_here = patch_binary::inspect_install(inst)
             .files
             .iter()
-            .any(|(_, st)| *st == patch_binary::FileState::Patched);
+            .any(|(_, st)| {
+                matches!(
+                    st,
+                    patch_binary::FileState::Patched | patch_binary::FileState::Partial
+                )
+            });
         let done = if patched_here && crate::elevate::needs_root(inst) {
             ctx.log(
                 Level::Info,
