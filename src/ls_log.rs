@@ -1140,12 +1140,19 @@ API Error: {Reason:UNSUPPORTED_LOCATION}
         );
         let files = [path.clone()];
         let h = history(&files, Duration::from_secs(600), Duration::from_secs(3600));
-        assert_eq!(
+        // Each question reads the clock for itself, so the second may turn over
+        // between two of them: the ages may differ by that, the counts may not.
+        let same = |a: Option<Sighting>, b: Option<Sighting>| {
+            let (a, b) = (a.expect("in the one pass"), b.expect("asked alone"));
+            assert_eq!(a.count, b.count);
+            assert!(a.ago.abs_diff(b.ago) <= Duration::from_secs(5), "{a:?} {b:?}");
+        };
+        same(
             h.refused_recent,
-            newest_refusal(&files, Duration::from_secs(600))
+            newest_refusal(&files, Duration::from_secs(600)),
         );
-        assert_eq!(h.refused, newest_refusal(&files, Duration::from_secs(3600)));
-        assert_eq!(h.answered, newest_answer(&files, Duration::from_secs(3600)));
+        same(h.refused, newest_refusal(&files, Duration::from_secs(3600)));
+        same(h.answered, newest_answer(&files, Duration::from_secs(3600)));
         assert_eq!(h.refused_recent.map(|s| s.count), Some(2));
         assert_eq!(h.refused.map(|s| s.count), Some(3));
         assert_eq!(h.answered.map(|s| s.count), Some(1));
