@@ -3,7 +3,7 @@
 use eframe::egui;
 
 use super::install_status::{
-    app_management_hint, install_name, patch_label, scanning, status_color, unsupported_note,
+    app_management_alert, install_name, patch_label, scanning, status_color, unsupported_note,
 };
 use crate::client_check::Tone;
 use crate::gui::{theme, widgets, App};
@@ -60,6 +60,10 @@ pub(super) fn overview(app: &mut App, ui: &mut egui::Ui) {
         app.worker.send(Cmd::DeepRefresh);
     }
     ui.add_space(5.0);
+    if let Some(note) = app.status.as_ref().and_then(|s| s.app_management_note()) {
+        app_management_alert(app, ui, &note);
+        ui.add_space(8.0);
+    }
     if !app.notices.is_empty() {
         if notices_card(ui, &app.notices) {
             app.notices.clear();
@@ -86,10 +90,6 @@ pub(super) fn overview(app: &mut App, ui: &mut egui::Ui) {
     for note in status.installs.iter().filter_map(unsupported_note) {
         ui.add_space(8.0);
         widgets::hint(ui, &note);
-    }
-    if let Some(note) = status.app_management_note() {
-        ui.add_space(8.0);
-        app_management_hint(app, ui, &note);
     }
 }
 

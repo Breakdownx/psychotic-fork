@@ -2,7 +2,7 @@
 
 use eframe::egui;
 
-use super::install_status::{app_management_hint, install_name, patch_label, scanning, status_color};
+use super::install_status::{app_management_alert, install_name, patch_label, scanning, status_color};
 use crate::gui::{theme, widgets, App};
 use crate::ops::{Cap, Cmd, InstallRow, State};
 
@@ -31,15 +31,16 @@ pub(super) fn installs(app: &mut App, ui: &mut egui::Ui) {
     let mut on = state.is_on();
     let enabled = !app.is_busy() && !matches!(state, State::Blocked(_));
     let title = "Разблокировка входа";
+    if let Some(note) = status.app_management_note() {
+        app_management_alert(app, ui, &note);
+        ui.add_space(10.0);
+    }
     if widgets::card(ui, |ui| {
         widgets::switch_row(ui, &mut on, enabled, title, |ui| {
             section_title(ui, title);
         })
     }) {
         app.worker.send(Cmd::Set(Cap::ClientPatch, on));
-    }
-    if let Some(note) = status.app_management_note() {
-        app_management_hint(app, ui, &note);
     }
     ui.add_space(10.0);
     widgets::card(ui, |ui| {

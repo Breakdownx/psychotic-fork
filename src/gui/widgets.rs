@@ -215,6 +215,28 @@ pub fn card<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
     shown.inner
 }
 
+/// An error the user has to act on: a red-edged block with a red title. Nothing
+/// on the page may look like it, or it stops standing out.
+pub fn alert<R>(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    let colors = theme::palette(ui);
+    egui::Frame::new()
+        .fill(colors.card.lerp_to_gamma(colors.bad, 0.12))
+        .corner_radius(CornerRadius::same(theme::RADIUS))
+        .inner_margin(egui::Margin::same(14))
+        .stroke(Stroke::new(1.5, colors.bad))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.label(
+                egui::RichText::new(format!("⚠ {title}"))
+                    .size(16.0)
+                    .strong()
+                    .color(colors.bad),
+            );
+            add(ui)
+        })
+        .inner
+}
+
 /// The one filled button per screen — the action the user came to press.
 pub fn primary(ui: &mut egui::Ui, text: &str, enabled: bool) -> egui::Response {
     let colors = theme::palette(ui);

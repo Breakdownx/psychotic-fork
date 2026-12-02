@@ -106,11 +106,18 @@ pub struct Status {
     pub unpatch_blocked: bool,
 }
 
+/// An App Management refusal in words: what went wrong, and what to do.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppManagementNote {
+    pub title: String,
+    pub detail: String,
+}
+
 impl Status {
-    /// What to do about an App Management refusal, for under the patch switch
+    /// What to do about an App Management refusal, for above the patch switch
     /// and in the overview; `None` when nothing is refused. Names what to
     /// switch on for this very process (`macos::app_management_grantee`).
-    pub fn app_management_note(&self) -> Option<String> {
+    pub fn app_management_note(&self) -> Option<AppManagementNote> {
         if !self.patch_blocked && !self.unpatch_blocked {
             return None;
         }
@@ -118,15 +125,32 @@ impl Status {
         let who = crate::macos::app_management_grantee();
         #[cfg(not(target_os = "macos"))]
         let who = String::from("программу, из которой запущен анлокер");
-        let what = if self.unpatch_blocked {
-            "снять патч с Antigravity"
+        let (title, what, then) = if self.unpatch_blocked {
+            (
+                "Патч не удалось убрать: нужно разрешение macOS",
+                "вернуть исходные файлы Antigravity, поэтому патч остался",
+                "ещё раз выключите «Разблокировку входа»",
+            )
         } else {
-            "пропатчить Antigravity"
+            (
+                "Патч не установился: нужно разрешение macOS",
+                "изменить файлы Antigravity",
+                "нажмите «Пропатчить» на вкладке «Установки»",
+            )
         };
-        Some(format!(
-            "macOS не даёт {what}: включите {who} в «Системные настройки» → \
-             «Конфиденциальность и безопасность» → «Управление приложениями» и повторите."
-        ))
+        // The last line: the releases are signed ad hoc, so an update of the
+        // unlocker is a different program to macOS. The switch can read on from
+        // the previous build while the write is still refused.
+        Some(AppManagementNote {
+            title: title.into(),
+            detail: format!(
+                "Анлокер не смог {what}.\n\
+                 1. Откройте «Управление приложениями» кнопкой ниже и включите {who}.\n\
+                 2. Вернитесь сюда и {then}.\n\
+                 Уже включено? Выключите и включите снова: после обновления анлокера \
+                 разрешение может сброситься."
+            ),
+        })
     }
 
     pub fn get(&self, cap: Cap) -> &State {

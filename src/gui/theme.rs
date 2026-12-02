@@ -108,6 +108,13 @@ fn install_font(ctx: &egui::Context) {
             "../../assets/lucide-panel.ttf"
         ))),
     );
+    // Ubuntu-Light has no arrow, so «Системные настройки» → … was drawn with an
+    // empty box. Hack, already shipped for the monospace face, has it.
+    fonts
+        .families
+        .entry(egui::FontFamily::Proportional)
+        .or_default()
+        .push("Hack".into());
     fonts.families.insert(
         egui::FontFamily::Name("Lucide".into()),
         vec!["Lucide".into()],

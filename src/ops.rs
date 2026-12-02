@@ -36,7 +36,7 @@ use crate::{background, endpoint, legacy_proxy, patch_binary};
 
 mod protocol;
 
-pub use protocol::{Cap, CheckSummary, ClientVersion, Cmd, Event, InstallRow, Level, State, Status};
+pub use protocol::{AppManagementNote, Cap, CheckSummary, ClientVersion, Cmd, Event, InstallRow, Level, State, Status};
 
 pub struct Worker {
     tx: Sender<Cmd>,
@@ -421,12 +421,12 @@ fn push_status(ctx: &mut Ctx, scan: Scan) {
 /// «Разблокировка входа» switch at 12 px; the status card carries the full
 /// steps.
 const APP_MGMT_SWITCH_NOTE: &str =
-    "macOS не даёт изменить Antigravity — включите «Управление приложениями»";
+    "патч не установился: нужно разрешение «Управление приложениями»";
 
 /// The same, for the other direction: the patch was switched off and macOS
 /// refuses to take it out, so the switch stays on.
 const APP_MGMT_UNPATCH_NOTE: &str =
-    "macOS не даёт снять патч — включите «Управление приложениями»";
+    "патч не удалось убрать: нужно разрешение «Управление приложениями»";
 
 fn read_status(ctx: &mut Ctx, deep: bool) -> Status {
     let admin = is_admin();
@@ -905,6 +905,13 @@ fn patch_found(ctx: &mut Ctx, found: Vec<(&'static str, PathBuf)>) -> bool {
             );
         }
         if let Some(e) = failed {
+            // Closing Antigravity does not help against App Management; the
+            // error already says what does.
+            #[cfg(target_os = "macos")]
+            if crate::macos::is_app_management_refusal(&e) {
+                ctx.log(Level::Err, format!("{label} — патч не записан: {e}"));
+                continue;
+            }
             ctx.log(
                 Level::Warn,
                 format!(
@@ -1179,9 +1186,11 @@ mod tests {
         assert_eq!(s.app_management_note(), None);
         s.patch_blocked = true;
         let patch = s.app_management_note().unwrap();
-        assert!(patch.contains("пропатчить") && patch.contains("Управление приложениями"));
+        assert!(patch.title.contains("не установился"));
+        assert!(patch.detail.contains("Управление приложениями"));
+        assert!(patch.detail.contains("Выключите и включите снова"));
         s.unpatch_blocked = true;
-        assert!(s.app_management_note().unwrap().contains("снять патч"));
+        assert!(s.app_management_note().unwrap().title.contains("не удалось убрать"));
     }
 
     #[test]
