@@ -2,7 +2,7 @@
 
 use eframe::egui;
 
-use crate::gui::{theme, widgets, App};
+use crate::gui::{theme, widgets};
 use crate::ops::{AppManagementNote, InstallRow};
 
 /// System Settings → Privacy & Security → App Management.
@@ -12,17 +12,16 @@ const APP_MANAGEMENT_URL: &str = "x-apple.systempreferences:com.apple.preference
 /// The App Management refusal, and on macOS a button straight to that setting.
 /// Drawn as an error and above everything it explains: as grey text under the
 /// switch it was missed, and the patch looked like it had silently failed.
-/// Coming back to the window after pressing it re-checks the installs, so the
-/// note goes away by itself once the permission is on.
-pub(super) fn app_management_alert(app: &mut App, ui: &mut egui::Ui, note: &AppManagementNote) {
+/// Coming back to the window re-checks every install, so the note goes away by
+/// itself once the permission is on.
+pub(super) fn app_management_alert(ui: &mut egui::Ui, note: &AppManagementNote) {
     let pressed = draw_app_management_alert(ui, note);
     #[cfg(target_os = "macos")]
     if pressed {
         crate::utils::open_url(APP_MANAGEMENT_URL);
-        app.recheck_on_focus = true;
     }
     #[cfg(not(target_os = "macos"))]
-    let _ = (app, pressed);
+    let _ = pressed;
 }
 
 /// True when the button to the setting was pressed; never off macOS.

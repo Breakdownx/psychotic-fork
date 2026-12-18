@@ -8,6 +8,8 @@
 
 use std::env;
 
+mod ai_domains;
+mod ai_reach;
 mod asar;
 mod background;
 mod canary;
@@ -62,10 +64,18 @@ fn main() {
     if env::args().skip(1).any(|a| {
         matches!(
             a.trim_start_matches('-').to_ascii_lowercase().as_str(),
-            "about" | "license" | "licence" | "version" | "v" | "cli" | "status"
+            "about" | "license" | "licence" | "version" | "v" | "cli" | "status" | "export-domains" | "check-ai"
         )
     }) {
         utils::attach_parent_console();
+    }
+
+    // Prints or writes a routing list and exits; touches no setting and no window.
+    if let Some(code) = ai_domains::handle_cli_flag() {
+        std::process::exit(code);
+    }
+    if let Some(code) = ai_reach::handle_cli_flag() {
+        std::process::exit(code);
     }
 
     // The DNS relay is gone. A logon task an older build registered for it may

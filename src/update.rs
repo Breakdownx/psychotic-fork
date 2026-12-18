@@ -184,7 +184,7 @@ pub fn is_newer_version(remote: &str, current: &str) -> bool {
 
 /// Client configuration for TLS. Reuses the project's standard pattern with WebPKI roots
 /// and HTTP/1.1 ALPN protocol.
-fn tls_config() -> Arc<ClientConfig> {
+pub(crate) fn tls_config() -> Arc<ClientConfig> {
     static CFG: OnceLock<Arc<ClientConfig>> = OnceLock::new();
     CFG.get_or_init(|| {
         let roots = rustls::RootCertStore {

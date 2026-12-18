@@ -95,9 +95,6 @@ pub struct App {
     main_view: main_view::ViewState,
     path_dialog: Option<String>,
     path_dialog_error: Option<String>,
-    /// Set by the App Management button: re-check the installs the next time
-    /// the window gets focus back, i.e. when the user returns from Settings.
-    recheck_on_focus: bool,
     /// Whether the window had focus last frame, to see it come back.
     was_focused: bool,
     /// Frames drawn so far, up to the few it takes to call the renderer proven
@@ -163,7 +160,6 @@ impl App {
             main_view: main_view::ViewState::default(),
             path_dialog: None,
             path_dialog_error: None,
-            recheck_on_focus: false,
             was_focused: true,
             frames: 0,
             theme: settings.theme,
@@ -305,12 +301,18 @@ impl App {
         }
     }
 
-    /// The user went to System Settings from the App Management note; now the
-    /// window has focus again, so ask whether macOS lets the patch in now.
+    /// The window came back from another app (for example a terminal where
+    /// Antigravity CLI was updating, or System Settings for App Management).
+    /// Re-read the installs now: the cached versions and patch states belong
+    /// to the last scan, so without this the window keeps showing an old
+    /// version and «Патч применён» until the user presses «Проверить».
     fn recheck_when_back(&mut self, ctx: &egui::Context) {
         let focused = ctx.input(|i| i.viewport().focused).unwrap_or(true);
-        if focused && !self.was_focused && self.recheck_on_focus && !self.is_busy() {
-            self.recheck_on_focus = false;
+        if focused
+            && !self.was_focused
+            && !self.is_busy()
+            && matches!(self.screen, Screen::Main)
+        {
             self.busy = Some("Проверка установок".into());
             self.worker.send(Cmd::Recheck);
         }

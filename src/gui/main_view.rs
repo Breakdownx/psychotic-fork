@@ -3,6 +3,8 @@
 use eframe::egui;
 use std::time::Instant;
 
+mod ai_domains;
+mod ai_reach;
 mod google_access;
 mod install_status;
 mod installations;
@@ -32,6 +34,8 @@ pub(super) struct ViewState {
     page: Page,
     brand_icon: Option<egui::TextureHandle>,
     log_copied: Option<(Instant, bool)>,
+    domains: ai_domains::State,
+    reach: ai_reach::State,
     confirm_deactivation: bool,
 }
 

@@ -78,7 +78,9 @@ done
 BIN="$STAGE/ag_unlocker"
 lipo -create -output "$BIN" "${SLICES[@]}"
 if [ "$ARCH_TAG" = universal ]; then
-  lipo "$BIN" -verify_arch arm64 x86_64
+  # One architecture per call: Xcode 27's lipo reads a second one as a file.
+  lipo "$BIN" -verify_arch arm64
+  lipo "$BIN" -verify_arch x86_64
 fi
 
 # Ad hoc, with the hardened runtime the window needs no entitlement against.

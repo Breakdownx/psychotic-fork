@@ -521,6 +521,13 @@ fn source_toward(dest: IpAddr) -> Option<IpAddr> {
     (!local.is_unspecified()).then_some(local)
 }
 
+/// Whether a tunnel holds the default route, and the path toward each of
+/// `dests`: the interfaces are read once for all of them.
+pub(crate) fn paths_to(dests: &[IpAddr]) -> (bool, Vec<Path>) {
+    let net = Net::read();
+    (net.vpn_default(), dests.iter().map(|d| net.path_to(*d)).collect())
+}
+
 /// Runs the whole check. Blocking: DNS, route lookups, two HTTPS probes and,
 /// on macOS and Linux, one `lsof` - seconds, so never on the paint thread.
 pub fn run() -> Report {

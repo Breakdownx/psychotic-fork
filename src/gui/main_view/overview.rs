@@ -61,7 +61,7 @@ pub(super) fn overview(app: &mut App, ui: &mut egui::Ui) {
     }
     ui.add_space(5.0);
     if let Some(note) = app.status.as_ref().and_then(|s| s.app_management_note()) {
-        app_management_alert(app, ui, &note);
+        app_management_alert(ui, &note);
         ui.add_space(8.0);
     }
     if !app.notices.is_empty() {
@@ -91,6 +91,10 @@ pub(super) fn overview(app: &mut App, ui: &mut egui::Ui) {
         ui.add_space(8.0);
         widgets::hint(ui, &note);
     }
+    ui.add_space(8.0);
+    super::ai_reach::reach_card(app, ui);
+    ui.add_space(8.0);
+    super::ai_domains::domains_card(ui, &mut app.main_view.domains);
 }
 
 /// The offset contours repeat the illuminated arch on the lock's face.

@@ -32,7 +32,7 @@ pub(super) fn installs(app: &mut App, ui: &mut egui::Ui) {
     let enabled = !app.is_busy() && !matches!(state, State::Blocked(_));
     let title = "Разблокировка входа";
     if let Some(note) = status.app_management_note() {
-        app_management_alert(app, ui, &note);
+        app_management_alert(ui, &note);
         ui.add_space(10.0);
     }
     if widgets::card(ui, |ui| {
@@ -41,6 +41,29 @@ pub(super) fn installs(app: &mut App, ui: &mut egui::Ui) {
         })
     }) {
         app.worker.send(Cmd::Set(Cap::ClientPatch, on));
+    }
+    ui.add_space(10.0);
+    let watchdog_state = status.watchdog.clone();
+    let mut watchdog_on = watchdog_state.is_on();
+    let watchdog_enabled = !app.is_busy() && !matches!(watchdog_state, State::Blocked(_));
+    let watchdog_title = "Автопатч";
+    if widgets::card(ui, |ui| {
+        widgets::switch_row(ui, &mut watchdog_on, watchdog_enabled, watchdog_title, |ui| {
+            section_title(ui, watchdog_title);
+            match &watchdog_state {
+                State::Partial(note) | State::OffNote(note) | State::Blocked(note) => {
+                    widgets::hint(ui, note);
+                }
+                State::On | State::Off => {
+                    widgets::hint(
+                        ui,
+                        "Накладывает патч после обновлений Antigravity, даже когда окно анлокера закрыто.",
+                    );
+                }
+            }
+        })
+    }) {
+        app.worker.send(Cmd::Set(Cap::Watchdog, watchdog_on));
     }
     ui.add_space(10.0);
     widgets::card(ui, |ui| {

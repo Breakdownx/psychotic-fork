@@ -942,8 +942,12 @@ fn patch_found(ctx: &mut Ctx, found: Vec<(&'static str, PathBuf)>) -> bool {
     }
     if wrote {
         // What the switch falls back to before the next deep read, and what an
-        // older build reading this file takes as the user's wish.
+        // older build reading this file takes as the user's wish. A manual
+        // «Пропатчить» on a row is also a fresh wish for the patch: keeping
+        // `patch_declined` set from an earlier off click would leave the
+        // watchdog off even when `auto_patch` is on.
         ctx.settings.client_patch = true;
+        ctx.settings.patch_declined = false;
         ctx.save_settings();
     }
     // Left raised: every caller re-reads the installs next and lowers it after.
